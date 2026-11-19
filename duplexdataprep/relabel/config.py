@@ -21,6 +21,7 @@ DEFAULTS = {
     "dnsmos_csv": None,          # default <out>/dnsmos_speech_streams.csv
     "min_ovr": 2.75,
     "export_dir": None,          # default <out>
+    "omniio_dir": None,          # default <out>/omniio
 }
 
 
@@ -33,6 +34,7 @@ def relabel_config(source) -> dict:
     cfg["audio"] = cfg["audio"] or source.audio_use
     cfg["dnsmos_csv"] = Path(cfg["dnsmos_csv"] or cfg["out"] / "dnsmos_speech_streams.csv")
     cfg["export_dir"] = Path(cfg["export_dir"] or cfg["out"])
+    cfg["omniio_dir"] = Path(cfg["omniio_dir"] or cfg["out"] / "omniio")
     return cfg
 
 

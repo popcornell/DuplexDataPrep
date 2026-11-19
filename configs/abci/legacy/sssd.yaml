@@ -5,3 +5,4 @@ extends: ../sssd.yaml
 relabel:
   out: /groups/gai51740/aci19134xt/relabel/sssd/full
   dnsmos_csv: /groups/gai51740/aci19134xt/relabel/sssd/dnsmos_speech_streams.csv
+  omniio_dir: /groups/gai51740/aci19134xt/omniio/audio/sssd/relabel_raw_2026-11

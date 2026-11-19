@@ -5,3 +5,4 @@ extends: ../openyap.yaml
 relabel:
   out: /groups/gai51740/aci19134xt/openyap-relabel/full
   dnsmos_csv: /groups/gai51740/aci19134xt/openyap-relabel/dnsmos_speech_streams.csv
+  omniio_dir: /groups/gai51740/aci19134xt/omniio/audio/openyap/relabel_raw_2026-11

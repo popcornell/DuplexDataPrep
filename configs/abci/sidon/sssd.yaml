@@ -6,3 +6,4 @@ audio:
   use: restored
 relabel:
   out: /groups/gai51740/aci19134xt/relabel/sssd/sidon
+  omniio_dir: /groups/gai51740/aci19134xt/omniio/audio/sssd/relabel_sidon

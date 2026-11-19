@@ -16,7 +16,7 @@ from .corpora import available, get_source
 
 
 RELABEL_STEPS = ["streams", "segment", "nemotron", "granite", "filter", "split", "mfa-prep",
-                 "mfa-dict", "finalize", "summary", "dnsmos-filter", "export", "paths"]
+                 "mfa-dict", "finalize", "summary", "dnsmos-filter", "export", "omniio", "paths"]
 
 
 def run_relabel(source, a):
@@ -36,6 +36,10 @@ def run_relabel(source, a):
         from .relabel.export import export
         return export(source, cfg, statuses=tuple(a.statuses.split(",")),
                       use_dnsmos=not a.no_dnsmos, final_dir=a.final_dir)
+
+    if a.step == "omniio":
+        from .relabel.omniio import write_omniio
+        return write_omniio(source, cfg, clips=a.clips, workers=a.workers, final_dir=a.final_dir)
 
     shards = None if a.shards == "all" else [int(x) for x in a.shards.split(",")]
     runs = shard_dirs(cfg, shards)
@@ -170,6 +174,8 @@ def main(argv=None) -> int:
     rl.add_argument("--final-dir", default="final")
     rl.add_argument("--statuses", default="ok", help="export: comma list of final statuses to keep")
     rl.add_argument("--no-dnsmos", action="store_true", help="export: ignore the DNSMOS stream filter")
+    rl.add_argument("--clips", action="store_true",
+                    help="omniio: also archive the ok segments of kept streams as clips")
 
     a = ap.parse_args(argv)
     source = get_source(a.corpus, config=a.config)

@@ -18,12 +18,18 @@ def row_stream(source, r) -> str:
 
 
 def iter_final(cfg, final_dir="final"):
+    for _, r in iter_final_runs(cfg, final_dir):
+        yield r
+
+
+def iter_final_runs(cfg, final_dir="final"):
+    """(shard dir, final row) over every finished shard."""
     for d in shard_dirs(cfg):
         p = d / final_dir / "segments.jsonl"
         if p.exists():
             with open(p) as fh:
                 for ln in fh:
-                    yield json.loads(ln)
+                    yield d, json.loads(ln)
 
 
 def stream_scores(source, cfg) -> dict[str, dict]:
@@ -105,4 +111,4 @@ def dnsmos_filter(source, cfg, report_thresholds=(2.5, 2.75, 3.0), final_dir="fi
             "tsv": str(cfg["out"] / "dnsmos_filter.tsv")}
 
 
-__all__ = ["dnsmos_filter", "iter_final", "row_stream", "stream_scores", "summary"]
+__all__ = ["dnsmos_filter", "iter_final", "iter_final_runs", "row_stream", "stream_scores", "summary"]

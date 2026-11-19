@@ -6,3 +6,4 @@ audio:
   use: restored
 relabel:
   out: /groups/gai51740/aci19134xt/relabel/notsofar/train_set/sidon
+  omniio_dir: /groups/gai51740/aci19134xt/omniio/audio/notsofar/train_set/relabel_sidon

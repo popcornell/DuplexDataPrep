@@ -34,3 +34,4 @@ relabel:
   granite:
     model: /groups/gai51740/aci19134xt/models/granite-speech-5.0-2b
   min_ovr: 2.75
+  omniio_dir: /groups/gai51740/aci19134xt/omniio/audio/fisher/relabel_raw   # private dir; share with setfacl (Fisher is LDC data)

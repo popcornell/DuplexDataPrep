@@ -36,7 +36,7 @@ duplexdataprep/
     cuts.py       supervisions -> FastMSS-ready Lhotse CutSets
   relabel/              pseudo labels for any corpus (see below)
     streams.py segment.py asr.py text.py filter.py split.py mfa.py finalize.py
-    report.py  export.py
+    report.py  export.py  omniio.py
   corpora/              one directory per corpus
     base.py             Channel, ChannelSource, the registry
     duplex/             the duplex layout (one FLAC + word JSON per side), shared adapter
@@ -53,7 +53,7 @@ configs/
   abci/sidon/           the same with `audio.use: restored`
   abci/legacy/          the finished standalone relabel runs, read only
   shards/<corpus>/      shard lists of those runs
-jobs/abci/              PBS jobs: prepare, restore, dnsmos, relabel_*, submit_relabel.sh
+jobs/abci/              PBS jobs: prepare, restore, dnsmos, relabel_*, omniio, submit_relabel.sh
 tools/                  parity_prep.sh  parity_collect.sh  parity_relabel.sh
                         smoke_notsofar.sh  make_notsofar_fixture.py
                         restore_dnsmos.sbatch  align_collect.sbatch   (Delta)
@@ -185,6 +185,7 @@ reference words). Every later stage reads that table.
 | `mfa-prep`, `mfa-dict` | OOVs → `mfa g2p` → dictionary (the job runs `mfa`) | mfa | CPU |
 | `finalize` | MFA words/phones, timing flag (median drift > 200 ms) | mfa | CPU |
 | `summary`, `dnsmos-filter`, `export` | run summary, stream filter (OVRL ≥ 2.75), Lhotse manifests | data | CPU |
+| `omniio` | OMNIIO archive of the streams (and optionally clips) + segment/stream tables | absynth | CPU |
 
 Decisions from the pilot (5 conversations, 1,492 segments, 3.4 h), kept as defaults:
 
@@ -213,7 +214,7 @@ left empty for those streams.
 ### Run on ABCI
 
 ```bash
-jobs/abci/submit_relabel.sh openyap                 # prepare -> segment (+ dnsmos) -> nemotron + granite -> post
+jobs/abci/submit_relabel.sh openyap                 # prepare -> segment (+ dnsmos) -> nemotron + granite -> post -> omniio
 jobs/abci/submit_relabel.sh candor --from segment   # stream tables already written
 EXTRACT=1 jobs/abci/submit_relabel.sh sssd          # also rebuild the duplex layout from the release
 jobs/abci/submit_relabel.sh openyap --restored      # configs/abci/sidon: relabel the Sidon output
@@ -245,12 +246,35 @@ duplexdataprep cuts openyap --recordings <out>/openyap_relabel_recordings.jsonl.
     --supervisions <out>/openyap_relabel_supervisions.jsonl.gz --resample 16000 --out-dir <dir>
 ```
 
+### OMNIIO archive
+
+`relabel omniio` (`jobs/abci/omniio.sh`, chained after `post`) writes the
+labelled corpus in the group's OMNIIO format (`omniio==0.1.2`, 16 bit FLAC at
+16 kHz) to `relabel.omniio_dir`:
+
+| path | content |
+|---|---|
+| `streams/` (`blob_*.bin`, `metadata.parquet`) | one item per speaker stream, id = stream id: the 16 kHz copy the labels were made on |
+| `clips/` (with `--clips` / `CLIPS=1`) | one item per segment with `final == ok` on a kept stream, id = segment id |
+| `segments.parquet` | every segment: stream, session, speaker, recording_id, channel, start, end, final, text_status, drift_ms, text, words `[{start, end, word}]`, stream_keep, in_clips |
+| `streams.parquet` | every stream: session, speaker, recording_id, channel, duration, DNSMOS SIG/BAK/OVRL, keep, segment and ok hours |
+| `README.json` | corpus, config, run directory, audio variant, thresholds, commit |
+
+Segment times are seconds in the stream, so a duplex loader reads a span of a
+`streams/` item with `omniio.interface.audio_read(path, start_byte, size,
+start_time, end_time)`. The archives go under
+`/groups/gai51740/aci19134xt/omniio/audio/<corpus>/relabel_<audio>`, not the
+shared `AUD/corpora/OMNIIO`, because Fisher is LDC data and the licences of
+the others have not been checked for sharing. Share them with `setfacl`. A
+rerun appends only the ids that are not yet in an archive.
+
 ### The finished standalone runs
 
 `configs/abci/legacy/{openyap,sssd,candor}.yaml` point at the outputs of the
 2026-11 runs. Their rows are keyed (conv, spk), and each adapter's
 `legacy_stream` maps them to stream ids, so `summary`, `dnsmos-filter` and
-`export` read them without a rerun. The other stages refuse them. Export needs
+`export` read them without a rerun, and so does `omniio` (their 16 kHz copies
+are `audio16k/<conv>_<spk>.wav`). The other stages refuse them. Export needs
 the corpus manifests (`duplexdataprep manifest <corpus>`).
 
 | corpus | segment audio | ok | ok hours in streams with OVRL ≥ 2.75 |
