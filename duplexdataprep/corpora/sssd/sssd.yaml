@@ -1,0 +1,29 @@
+# SSSD. 16 kHz stereo FLAC per conversation (one speaker per channel) with
+# Parakeet-v3 word times; `duplexdataprep extract sssd` writes the duplex layout
+# (one mono FLAC + transcript JSON per side) under `root`.
+#
+# SSSD has only ever been on ABCI, so these defaults are ABCI paths.
+name: sssd
+
+release: /groups/gai51740/aci19134xt/datasets/SSSD
+root: /groups/gai51740/aci19134xt/relabel/sssd/data      # duplex layout (extract output)
+
+manifests:
+  dir: /groups/gai51740/aci19134xt/duplexdataprep/manifests
+  recordings: sssd_recordings.jsonl.gz
+  recordings_restored: sssd_recordings_sidon24k.jsonl.gz
+  supervisions: sssd_supervisions.jsonl.gz
+
+segment:          # utterances from word times (prep/collect path); see openyap.yaml
+  pause_split: 1.0
+  max_dur: 20.0
+  min_gap: 0.30
+  pad: 0.30
+
+audio:
+  use: raw
+  restored_dir: /groups/gai51740/aci19134xt/duplexdataprep/audio/sssd_sidon24k
+  restored_ext: .flac
+
+prep:
+  n_shards: 40

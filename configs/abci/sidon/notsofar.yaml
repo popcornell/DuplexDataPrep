@@ -1,0 +1,8 @@
+# notsofar, Sidon-restored: `restore` writes audio.restored_dir, then every stage
+# (relabel, prep, dnsmos) reads the restored files. Use with
+#   DUPLEXDATAPREP_CONFIG_DIR=$DDP_ROOT/configs/abci/sidon
+extends: ../notsofar.yaml
+audio:
+  use: restored
+relabel:
+  out: /groups/gai51740/aci19134xt/relabel/notsofar/train_set/sidon

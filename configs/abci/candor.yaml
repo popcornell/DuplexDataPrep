@@ -1,0 +1,53 @@
+# CANDOR on ABCI: only Candor.tar is here. `extract candor --from-tar` writes the
+# duplex layout to `layout_root` (already there from the standalone run's
+# prepare_candor.py: same format), `manifest candor` builds utterance manifests
+# from its AWS word times, and `audio.mode: manifest` reads each side from them.
+name: candor
+
+tar: /groups/gai51740/aci19134xt/datasets/Candor/Candor.tar
+layout_root: /groups/gai51740/aci19134xt/relabel/candor/data
+variant: aws_words            # not a CANDOR turn table: utterances from the AWS words
+
+manifests:
+  root: /groups/gai51740/aci19134xt/duplexdataprep/manifests
+  recordings: candor_recordings_layout.jsonl.gz
+  supervisions: candor_supervisions_layout.jsonl.gz
+
+segment:
+  pause_split: 1.0
+  max_dur: 20.0
+  min_gap: 0.30
+  pad: 0.30
+  word_types: [word, filler]   # fillers count as speech (the standalone relabel run used every token)
+
+prep:
+  n_shards: 40
+
+audio:
+  mode: manifest
+  use: raw
+  restored_dir: /groups/gai51740/aci19134xt/duplexdataprep/audio/candor_sidon24k
+  restored_ext: .flac
+
+resegment:
+  max_dur: 20.0
+  min_gap: 0.30
+
+restore:            # see openyap.yaml for the checkpoints and why the gate is off
+  feature_extractor: /groups/gai51740/aci19134xt/models/sidon/feature_extractor_cuda.pt
+  decoder: /groups/gai51740/aci19134xt/models/sidon/decoder_cuda.pt
+  out_sr: 24000
+  gate: false
+
+dnsmos:
+  model: /groups/gai51740/aci19134xt/models/dnsmos/sig_bak_ovr.onnx
+  merge_gap: 0.5
+  min_region: 2.0
+
+relabel:
+  out: /groups/gai51740/aci19134xt/relabel/candor/raw
+  n_shards: 16
+  shard_lists: $DDP_ROOT/configs/shards/candor
+  granite:
+    model: /groups/gai51740/aci19134xt/models/granite-speech-5.0-2b
+  min_ovr: 2.75

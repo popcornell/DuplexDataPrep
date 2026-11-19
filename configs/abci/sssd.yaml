@@ -1,0 +1,46 @@
+# SSSD on ABCI. `root` is the duplex layout written by `extract sssd`
+# (already there from the standalone run's prepare_sssd.py: same format).
+name: sssd
+
+release: /groups/gai51740/aci19134xt/datasets/SSSD
+root: /groups/gai51740/aci19134xt/relabel/sssd/data
+
+manifests:
+  dir: /groups/gai51740/aci19134xt/duplexdataprep/manifests
+  recordings: sssd_recordings.jsonl.gz
+  recordings_restored: sssd_recordings_sidon24k.jsonl.gz
+  supervisions: sssd_supervisions.jsonl.gz
+
+segment:
+  pause_split: 1.0
+  max_dur: 20.0
+  min_gap: 0.30
+  pad: 0.30
+  word_types: [word, filler]   # fillers count as speech (the standalone relabel run used every token)
+
+audio:
+  use: raw
+  restored_dir: /groups/gai51740/aci19134xt/duplexdataprep/audio/sssd_sidon24k
+  restored_ext: .flac
+
+prep:
+  n_shards: 40
+
+restore:            # see openyap.yaml for the checkpoints and why the gate is off
+  feature_extractor: /groups/gai51740/aci19134xt/models/sidon/feature_extractor_cuda.pt
+  decoder: /groups/gai51740/aci19134xt/models/sidon/decoder_cuda.pt
+  out_sr: 24000
+  gate: false
+
+dnsmos:
+  model: /groups/gai51740/aci19134xt/models/dnsmos/sig_bak_ovr.onnx
+  merge_gap: 0.5
+  min_region: 2.0
+
+relabel:
+  out: /groups/gai51740/aci19134xt/relabel/sssd/raw
+  n_shards: 16
+  shard_lists: $DDP_ROOT/configs/shards/sssd
+  granite:
+    model: /groups/gai51740/aci19134xt/models/granite-speech-5.0-2b
+  min_ovr: 2.75

@@ -1,0 +1,7 @@
+# The finished standalone openyap-relabel run for openyap (2026-11), read-only:
+#   duplexdataprep relabel {summary,dnsmos-filter,export} openyap --config configs/abci/legacy/openyap.yaml
+# Its rows are keyed (conv, spk); the adapter maps them to stream ids.
+extends: ../openyap.yaml
+relabel:
+  out: /groups/gai51740/aci19134xt/openyap-relabel/full
+  dnsmos_csv: /groups/gai51740/aci19134xt/openyap-relabel/dnsmos_speech_streams.csv

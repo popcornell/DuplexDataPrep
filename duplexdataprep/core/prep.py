@@ -30,7 +30,7 @@ def build_corpus(source, corpus_dir, n_shards=60, limit=0, report=None,
     missing_audio: list[str] = []
     per_shard: dict[str, int] = defaultdict(int)
 
-    for ch in source.iter_channels(limit=limit):
+    for ch in source.channels(limit=limit):
         sd = corpus / shard_name(shard_of(ch.group_index, n_shards))
         sd.mkdir(exist_ok=True)
 

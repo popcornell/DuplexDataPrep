@@ -1,0 +1,61 @@
+# OpenYAP-1K on ABCI (2026-11-05 release, 1,604 conversation dirs).
+# Use: DUPLEXDATAPREP_CONFIG_DIR=$DDP_ROOT/configs/abci (the jobs/abci scripts set it).
+# The finished standalone relabel run is read through legacy/openyap.yaml.
+name: openyap
+
+root: /groups/gai51740/aci19134xt/datasets/OpenYAP/open-yap-1k_2026-11-05_flac_9be1f11b/conversations
+
+manifests:
+  dir: /groups/gai51740/aci19134xt/duplexdataprep/manifests
+  recordings: openyap_recordings.jsonl.gz
+  recordings_restored: openyap_recordings_sidon24k.jsonl.gz
+  supervisions: openyap_supervisions.jsonl.gz
+
+segment:            # utterances from the ASR word times (see the packaged openyap.yaml)
+  pause_split: 1.0
+  max_dur: 20.0
+  min_gap: 0.30
+  pad: 0.30
+  word_types: [word, filler]   # fillers count as speech (the standalone relabel run used every token)
+
+audio:
+  use: raw          # restored = relabel/align/score the Sidon output instead
+  restored_dir: /groups/gai51740/aci19134xt/duplexdataprep/audio/openyap_sidon24k
+  restored_ext: .flac
+
+prep:
+  n_shards: 40
+
+# Sidon (`duplexdataprep restore openyap`, GPU, granite env has torch/torchaudio).
+# The checkpoints are not on ABCI yet: copy them from Delta
+# (/scratch/bbjs/cornell2/fisher/sidon_ckpt/) to the paths below.
+restore:
+  feature_extractor: /groups/gai51740/aci19134xt/models/sidon/feature_extractor_cuda.pt
+  decoder: /groups/gai51740/aci19134xt/models/sidon/decoder_cuda.pt
+  out_sr: 24000
+  chunk_seconds: 20.0
+  overlap_seconds: 2.0
+  batch_size: 8
+  dtype: fp32
+  # Off for relabelling: the gate attenuates everything outside the
+  # *reference* word times, i.e. exactly the speech the reference ASR missed
+  # and the re-transcription is meant to recover.
+  gate: false
+  gate_pad: 0.10
+  gate_fade_ms: 20.0
+  gate_floor_db: -60.0
+
+dnsmos:
+  model: /groups/gai51740/aci19134xt/models/dnsmos/sig_bak_ovr.onnx
+  merge_gap: 0.5
+  min_region: 2.0
+
+relabel:
+  out: /groups/gai51740/aci19134xt/relabel/openyap/raw    # restored run: .../openyap/sidon with audio.use: restored
+  n_shards: 16
+  shard_lists: $DDP_ROOT/configs/shards/openyap     # the shards of the finished run
+  nemotron:
+    model: nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B   # served name; weights in models/
+  granite:
+    model: /groups/gai51740/aci19134xt/models/granite-speech-5.0-2b
+  min_ovr: 2.75

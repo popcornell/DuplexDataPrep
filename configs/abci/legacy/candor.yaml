@@ -1,0 +1,7 @@
+# The finished standalone openyap-relabel run for candor (2026-11), read-only:
+#   duplexdataprep relabel {summary,dnsmos-filter,export} candor --config configs/abci/legacy/candor.yaml
+# Its rows are keyed (conv, spk); the adapter maps them to stream ids.
+extends: ../candor.yaml
+relabel:
+  out: /groups/gai51740/aci19134xt/relabel/candor/full
+  dnsmos_csv: /groups/gai51740/aci19134xt/relabel/candor/dnsmos_speech_streams.csv

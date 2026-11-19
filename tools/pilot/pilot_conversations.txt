@@ -1,0 +1,5 @@
+conv_068fb2704163	both_bleed
+conv_8b38aea212c8	one_bleed_one_clean
+conv_0fa9bc26a7e2	both_moderate
+conv_f733f9bc9cc9	both_mostly_clean
+conv_93a2067b0eca	both_clean

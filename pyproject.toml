@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "duplexdataprep"
-version = "0.3.0"
+version = "0.4.0"
 description = "Multi-speaker corpus preprocessing for forced alignment and FastMSS simulation"
 requires-python = ">=3.10"
 dependencies = ["pyyaml>=5.4"]
@@ -15,9 +15,13 @@ collect = ["praatio>=6.0"]
 # `restore` (Sidon) and `dnsmos`; on Delta these run in the `sidon` and
 # urgent_baselines envs respectively rather than being installed together.
 restore = ["torch", "torchaudio", "soundfile"]
-dnsmos = ["espnet", "onnxruntime", "soundfile"]
-# Cut construction / FastMSS staging (not yet ported).
+dnsmos = ["onnxruntime", "scipy", "soundfile"]
 sim = ["lhotse>=1.33"]
+# relabel, per stage (they run in different envs on ABCI; see jobs/abci/env.sh):
+relabel-segment = ["torch", "torchaudio", "silero-vad", "soundfile"]
+relabel-asr = ["openai", "soundfile", "torch", "transformers>=4.52.1", "accelerate"]
+relabel-filter = ["jiwer", "nemo_text_processing"]
+relabel-align = ["praatio>=6.0", "soundfile"]  # + Montreal Forced Aligner
 
 [project.scripts]
 duplexdataprep = "duplexdataprep.cli:main"
@@ -30,3 +34,4 @@ include = ["duplexdataprep*"]
 "duplexdataprep.corpora.candor" = ["*.yaml"]
 "duplexdataprep.corpora.notsofar" = ["*.yaml"]
 "duplexdataprep.corpora.openyap" = ["*.yaml"]
+"duplexdataprep.corpora.sssd" = ["*.yaml"]

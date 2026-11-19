@@ -10,6 +10,10 @@ and its knobs. Resolution order, first hit wins:
 
 String values are passed through `expandvars`/`expanduser`, so a config can be
 written against `$DUPLEXDATAPREP_DATA_ROOT` and moved between machines without edits.
+
+A config may start from another one: `extends: <path>` (relative to the file
+that says it) loads that file first and deep-merges this one over it, so a
+site or run variant only lists what it changes.
 """
 
 from __future__ import annotations
@@ -52,6 +56,17 @@ def deep_update(base: dict, other: dict) -> dict:
     return out
 
 
+def _load_extending(path: Path, depth: int = 0) -> dict:
+    if depth > 8:
+        raise ValueError(f"{path}: `extends` chain too deep")
+    cfg = expand(_load_yaml(path))
+    parent = cfg.pop("extends", None)
+    if parent:
+        base = _load_extending((Path(path).parent / parent).resolve(), depth + 1)
+        cfg = deep_update(base, cfg)
+    return cfg
+
+
 def config_path(corpus: str, package_dir: Path, explicit=None) -> Path:
     if explicit:
         return Path(explicit)
@@ -69,7 +84,7 @@ def load_config(corpus: str, package_dir: Path, explicit=None,
     path = config_path(corpus, package_dir, explicit)
     if not path.exists():
         raise FileNotFoundError(f"no config for corpus {corpus!r} at {path}")
-    cfg = expand(_load_yaml(path))
+    cfg = _load_extending(path)
     if overrides:
         cfg = deep_update(cfg, overrides)
     cfg["_config_path"] = str(path)

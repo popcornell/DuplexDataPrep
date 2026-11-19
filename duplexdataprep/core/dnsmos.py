@@ -1,135 +1,174 @@
-"""DNSMOS P.835 per speaker channel, over its most speech-dense windows.
+"""DNSMOS P.835 per speaker channel, on that channel's speech only.
 
-Ported from `MFA/scripts/dnsmos_sessions.py`. Scored per *channel*, not per
-utterance: DNSMOS's input is 9.01 s, meaningless on a backchannel, and the
-failure being hunted -- one badly recorded side of a conversation -- is a
-property of the channel. Windows are placed where the channel's own turns are,
-because scoring silence measures the noise floor, not the speech.
+Ported from openyap-relabel's `dnsmos.py` (protocol decided 2026-11-08); it
+replaces the earlier 12 x 10 s speech-dense-window protocol.
 
-Protocol cost is not linear in window length: DNSMOS scores 9.01 s segments at
-a 1 s hop, so a 10 s window is 1 model pass and a 20 s window is 11. Scores
-from different protocols (`windows` x `win_sec`) are not comparable; keep one
-per corpus.
+Model: microsoft/DNS-Challenge `DNSMOS/sig_bak_ovr.onnx` (regular, not
+personalized) with the polyfit of `dnsmos_local.py`; its window scores
+reproduce OpenYAP's shipped values (corr >= 0.999).
 
-Output is one JSON per shard, `{file_id: {OVRL, SIG, BAK, P808_MOS, *_min,
-n_windows, windows, ...}}`, checkpointed as it goes and resumable.
+Speech regions: the channel's reference words (`Channel.words`; its turns when
+it has none) merged across gaps < `merge_gap` (0.5 s); regions shorter than
+`min_region` (2.0 s: backchannels, single words) are dropped. The kept regions
+are concatenated, scored with 9.01 s windows every 3 s, and the channel's score
+is the median over windows. A channel with less than 9.01 s of kept speech gets
+no score (empty), and the stream filter drops it.
 
-Needs espnet2's `DNSMOS_local` + onnxruntime (the urgent_baselines env on Delta).
+Any audio rate is resampled to 16 kHz. Two files are written, whatever the
+corpus size (the group has a file-count quota): `<out_csv>` (one row per
+channel) and `<out_csv>.details.jsonl.gz` (regions + window scores). Re-running
+with the same `out_csv` only scores channels missing from it.
+
+CPU only: needs numpy, scipy, soundfile, onnxruntime.
 """
 
 from __future__ import annotations
 
+import csv
+import gzip
 import json
+import math
+import os
+from multiprocessing import Pool
 from pathlib import Path
 
 from .sharding import shard_of
 
-CHECKPOINT_EVERY = 10
+SR, WIN, STEP = 16000, 9.01, 3.0
+FIELDS = ["stream", "session", "speaker", "duration_s", "regions", "speech_s", "windows",
+          "sig_median", "bak_median", "ovr_median", "audio"]
+_S = None
+_POLY = None
 
 
-def pick_windows(speech, total_dur, win, k):
-    """Up to k non-overlapping windows, ranked by how much speech they hold."""
-    if total_dur < win:
-        return [(0.0, total_dur)] if total_dur > 1.0 else []
-    cands, t = [], 0.0
-    while t + win <= total_dur:
-        lo, hi = t, t + win
-        covered = sum(min(hi, e) - max(lo, s) for s, e in speech if e > lo and s < hi)
-        cands.append((covered, t))
-        t += win / 2
-    cands.sort(reverse=True)
-    chosen = []
-    for covered, t in cands:
-        if covered < win * 0.25:          # a quarter of the window must be speech
-            continue
-        if any(abs(t - c) < win for c in chosen):
-            continue
-        chosen.append(t)
-        if len(chosen) >= k:
-            break
-    return [(t, t + win) for t in sorted(chosen)]
+def _init(model):
+    global _S, _POLY
+    import numpy as np
+    import onnxruntime as ort
+    o = ort.SessionOptions()
+    o.intra_op_num_threads = o.inter_op_num_threads = 1
+    _S = ort.InferenceSession(model, o, providers=["CPUExecutionProvider"])
+    _POLY = (np.poly1d([-0.08397278, 1.22083953, 0.0052439]),
+             np.poly1d([-0.13166888, 1.60915514, -0.39604546]),
+             np.poly1d([-0.06766283, 1.11546468, 0.04602535]))
 
 
-def score(source, out, shard=0, n_shards=1, limit=0, audio=None, device="cuda",
-          resume=True, log=print) -> dict:
+def speech_regions(spans, merge_gap, min_region):
+    regs = []
+    for s, e in sorted((s, e) for s, e in spans if e > s):
+        if regs and s - regs[-1][1] < merge_gap:
+            regs[-1][1] = max(regs[-1][1], e)
+        else:
+            regs.append([s, e])
+    return [(s, e) for s, e in regs if e - s >= min_region]
+
+
+def _score_windows(x):
+    L, H = int(WIN * SR), int(STEP * SR)
+    out = []
+    for st in range(0, len(x) - L + 1, H):
+        s, b, o = _S.run(None, {"input_1": x[None, st:st + L]})[0][0]
+        out.append((float(_POLY[0](s)), float(_POLY[1](b)), float(_POLY[2](o))))
+    return out
+
+
+def _stream(job):
     import numpy as np
     import soundfile as sf
-    from espnet2.enh.layers.dnsmos import DNSMOS_local
 
-    cfg = source.config.get("dnsmos", {})
-    model_dir = Path(cfg["model_dir"])
-    windows, win_sec = int(cfg.get("windows", 12)), float(cfg.get("win_sec", 10.0))
-    model = DNSMOS_local(str(model_dir / "sig_bak_ovr.onnx"),
-                         str(model_dir / "model_v8.onnx"),
-                         use_gpu=("cuda" in device))
+    meta, path, regs = job
+    a, sr = sf.read(path, dtype="float32")
+    if a.ndim > 1:
+        a = a.mean(1)
+    if sr != SR:
+        from scipy.signal import resample_poly
+        g = math.gcd(sr, SR)
+        a = resample_poly(a, SR // g, sr // g).astype(np.float32)
+    x = (np.concatenate([a[int(s * SR):int(e * SR)] for s, e in regs])
+         if regs else np.zeros(0, np.float32))
+    w = _score_windows(x) if len(x) >= int(WIN * SR) else []
+    med = lambda i: round(float(np.median([v[i] for v in w])), 3) if w else None  # noqa: E731
+    row = {**meta, "duration_s": round(len(a) / SR, 1), "regions": len(regs),
+           "speech_s": round(len(x) / SR, 1), "windows": len(w),
+           "sig_median": med(0), "bak_median": med(1), "ovr_median": med(2), "audio": path}
+    return {"row": row, "regions": [(round(s, 2), round(e, 2)) for s, e in regs],
+            "windows": [[round(v, 2) for v in t] for t in w]}
 
-    out = Path(out)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    results = json.loads(out.read_text()) if resume and out.exists() else {}
-    log(f"[dnsmos] {source.name} shard {shard}/{n_shards} {windows}x{win_sec:g}s "
-        f"({len(results)} already scored)", flush=True)
 
-    def flush():
-        tmp = out.with_name(out.name + ".part")
-        tmp.write_text(json.dumps(results, indent=1))
-        tmp.replace(out)
+def read_scores(path) -> dict[str, dict]:
+    """CSV -> {stream: row}. Also reads the standalone openyap-relabel CSVs,
+    whose rows are keyed (conv, spk) -- those come back keyed `conv|spk`."""
+    out = {}
+    with open(path, newline="") as fh:
+        for r in csv.DictReader(fh):
+            key = r.get("stream") or f"{r['conv']}|{r['spk']}"
+            out[key] = r
+    return out
 
-    kw = {"audio": audio} if audio else {}
-    n_new = 0
-    for ch in source.iter_channels(limit=limit, **kw):
-        if shard_of(ch.group_index, n_shards) != shard or ch.file_id in results:
+
+def score(source, out_csv, audio=None, shard=0, n_shards=1, limit=0, workers=32,
+          resume=True, log=print) -> dict:
+    cfg = source.config.get("dnsmos") or {}
+    model = cfg.get("model")
+    if not model or not Path(model).exists():
+        raise FileNotFoundError(f"dnsmos.model (sig_bak_ovr.onnx) not found: {model!r}")
+    merge_gap = float(cfg.get("merge_gap", 0.5))
+    min_region = float(cfg.get("min_region", 2.0))
+
+    out_csv = Path(out_csv)
+    out_csv.parent.mkdir(parents=True, exist_ok=True)
+    det_path = Path(str(out_csv) + ".details.jsonl.gz")
+    rows, details = {}, {}
+    if resume and out_csv.exists() and det_path.exists():
+        with gzip.open(det_path, "rt") as fh:
+            for ln in fh:
+                d = json.loads(ln)
+                if "stream" in d["row"]:
+                    details[d["row"]["stream"]] = d
+        rows = {k: d["row"] for k, d in details.items()}
+
+    jobs, missing = [], []
+    for ch in source.channels(limit=limit, audio=audio):
+        if shard_of(ch.group_index, n_shards) != shard or ch.file_id in rows:
             continue
-        path = Path(ch.audio_path)
-        if not path.exists():
-            results[ch.file_id] = {"error": "missing_audio", "path": str(path)}
+        if not Path(ch.audio_path).exists():
+            missing.append(str(ch.audio_path))
             continue
-        info = sf.info(str(path))
-        dur = info.frames / info.samplerate
-        speech = sorted((s, e) for s, e, _ in ch.turns)
-        wins = pick_windows(speech, dur, win_sec, windows)
-        if not wins:
-            results[ch.file_id] = {"error": "no_window", "duration": round(dur, 1)}
-            continue
+        spans = [(s, e) for s, e, _ in (ch.words or ch.turns)]
+        meta = {"stream": ch.file_id, "session": ch.conversation, "speaker": ch.speaker}
+        jobs.append((meta, str(ch.audio_path), speech_regions(spans, merge_gap, min_region)))
+    log(f"[dnsmos] {source.name} shard {shard}/{n_shards}: {len(jobs)} channels to score, "
+        f"{len(rows)} already scored, {len(missing)} missing audio", flush=True)
 
-        scores = []
-        for lo, hi in wins:
-            try:
-                x, fs = sf.read(str(path), start=int(lo * info.samplerate),
-                                stop=int(hi * info.samplerate), dtype="float32")
-            except sf.LibsndfileError as exc:   # damaged seektable: drop the window
-                log(f"  {ch.file_id}: window {lo:.0f}s unreadable ({exc})", flush=True)
-                continue
-            if x.ndim > 1:
-                x = x[:, 0]
-            s = model(x, fs)
-            scores.append({k: float(v) for k, v in s.items()
-                           if isinstance(v, (int, float, np.floating))})
-        if not scores:
-            results[ch.file_id] = {"error": "unreadable", "duration": round(dur, 1)}
-            continue
+    with Pool(workers, initializer=_init, initargs=(model,)) as pool:
+        for i, d in enumerate(pool.imap_unordered(_stream, jobs), 1):
+            rows[d["row"]["stream"]] = d["row"]
+            details[d["row"]["stream"]] = d
+            if i % 200 == 0:
+                log(f"[dnsmos] {i}/{len(jobs)}", flush=True)
+    if not rows:
+        raise SystemExit("no channels scored")
 
-        agg = {}
-        for k in scores[0]:
-            vals = [s[k] for s in scores]
-            agg[k] = round(float(np.mean(vals)), 3)
-            agg[k + "_min"] = round(float(np.min(vals)), 3)
-        agg.update(n_windows=len(scores), duration=round(dur, 1),
-                   speech_seconds=round(sum(e - s for s, e in speech), 1),
-                   audio=str(path),
-                   windows=[{"start": round(lo, 1), **s} for (lo, _), s in zip(wins, scores)])
-        results[ch.file_id] = agg
-        n_new += 1
-        log(f"  {ch.file_id} OVRL={agg.get('OVRL', float('nan')):.2f} "
-            f"SIG={agg.get('SIG', float('nan')):.2f} "
-            f"BAK={agg.get('BAK', float('nan')):.2f}", flush=True)
-        if n_new % CHECKPOINT_EVERY == 0:
-            flush()
-    flush()
+    tmp = Path(str(det_path) + ".tmp")
+    with gzip.open(tmp, "wt") as fh:
+        for k in sorted(details):
+            d = dict(details[k])
+            d.update(metric="dnsmos_p835 on speech only", merge_gap_s=merge_gap,
+                     min_region_s=min_region, window_s=WIN, step_s=STEP)
+            fh.write(json.dumps(d) + "\n")
+    os.replace(tmp, det_path)
+    tmp = Path(str(out_csv) + ".tmp")
+    with open(tmp, "w", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=FIELDS)
+        w.writeheader()
+        w.writerows(rows[k] for k in sorted(rows))
+    os.replace(tmp, out_csv)
 
-    ok = sorted(v["OVRL"] for v in results.values() if "OVRL" in v)
-    stats = {"shard": shard, "scored": len(ok), "new": n_new,
-             "errors": sum("error" in v for v in results.values()), "output": str(out)}
-    if ok:
-        stats["OVRL"] = {"min": ok[0], "p25": ok[len(ok) // 4],
-                         "median": ok[len(ok) // 2], "max": ok[-1]}
+    ov = sorted(r["ovr_median"] for r in rows.values() if r["ovr_median"] is not None)
+    stats = {"shard": shard, "scored": len(ov), "new": len(jobs),
+             "no_score": len(rows) - len(ov), "missing_audio": len(missing),
+             "output": str(out_csv)}
+    if ov:
+        stats["OVRL"] = {"p10": ov[len(ov) // 10], "median": ov[len(ov) // 2],
+                         "p90": ov[9 * len(ov) // 10]}
     return stats

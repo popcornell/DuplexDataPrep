@@ -48,14 +48,12 @@ RC=$?
 echo "restore rc=$RC wall=$(( $(date +%s) - t0 ))s"
 [ "$RC" -ne 0 ] && exit $RC
 
-# DNSMOS offline: the espnet wrapper otherwise tries the HF hub.
-export HF_HOME=/scratch/bbjs/cornell2/temp_dahee_eval/urgent_baselines/urgent_metrics/hf_cache
-export HF_HUB_OFFLINE=1
+# Speech-only DNSMOS (CPU, onnxruntime + scipy + soundfile from that env).
 for AUDIO in raw restored; do
   t0=$(date +%s)
   "$DNSMOS_PY" -u -m duplexdataprep dnsmos "$CORPUS" --audio "$AUDIO" \
-      --shard "$SHARD" --n-shards "$N_SHARDS" \
-      --out "$OUT_DIR/dnsmos_${AUDIO}_${TAG}.json"
+      --shard "$SHARD" --n-shards "$N_SHARDS" --workers "${SLURM_CPUS_PER_TASK:-8}" \
+      --out "$OUT_DIR/dnsmos_${AUDIO}_${TAG}.csv"
   RC=$?
   echo "dnsmos[$AUDIO] rc=$RC wall=$(( $(date +%s) - t0 ))s"
   [ "$RC" -ne 0 ] && exit $RC
