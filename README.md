@@ -2,12 +2,24 @@
 
 Multi-speaker corpus preprocessing for forced alignment and FastMSS meeting
 simulation. Extracted from the MFA repo so the same pipeline can run over any
-corpus that can be expressed as *single-speaker channels* — Fisher, CANDOR,
-LibriSpeech, NOTSOFAR-1, and duplex releases like OpenYAP-1K.
+corpus that can be expressed as *single-speaker channels*: Fisher, CANDOR,
+SSSD, NOTSOFAR-1 and duplex releases like OpenYAP-1K.
 
-For a duplex corpus the chain is: word times → utterances → **Sidon** restoration
-(→ 24 kHz) → **MFA** per speaker channel → **DNSMOS** per channel → Lhotse
-CutSets → FastMSS simulated meetings.
+There are two ways to get word alignments for a corpus:
+
+- **relabel** (`duplexdataprep relabel`, the default for OpenYAP, SSSD and
+  CANDOR, and usable on any corpus): each speaker channel is transcribed again
+  with Nemotron 3.5 Transcribe, cross checked against Granite Speech 5.0 and the
+  release's own labels, cut at pauses and force aligned with MFA. Segments and
+  streams that fail a check are flagged instead of aligned. Ported from the
+  standalone `openyap-relabel` project; see [Pseudo labels](#pseudo-labels-relabel).
+- **prep/collect**: the release's own turns go to MFA unchanged and the
+  alignments are folded back into its supervisions. Kept for Fisher and
+  NOTSOFAR parity with the Delta pipeline.
+
+Either way the chain around it is the same: optional **Sidon** restoration
+(any corpus) → labels → **DNSMOS** per channel → Lhotse CutSets → FastMSS
+simulated meetings.
 
 FastMSS itself stays an unmodified external dependency. This package is the
 pre/post work around it.
@@ -19,36 +31,35 @@ duplexdataprep/
   core/                 corpus-agnostic stages
     manifests.py  segments.py  textgrid.py  sharding.py
     config.py     prep.py      collect.py
-    restore.py    Sidon speech restoration (GPU)
-    dnsmos.py     DNSMOS P.835 per speaker channel
-    cuts.py       MFA supervisions -> FastMSS-ready Lhotse CutSets
+    restore.py    Sidon speech restoration (GPU), any corpus with a `restore:` section
+    dnsmos.py     DNSMOS P.835 per speaker channel, speech only (CPU)
+    cuts.py       supervisions -> FastMSS-ready Lhotse CutSets
+  relabel/              pseudo labels for any corpus (see below)
+    streams.py segment.py asr.py text.py filter.py split.py mfa.py finalize.py
+    report.py  export.py  omniio.py
   corpora/              one directory per corpus
     base.py             Channel, ChannelSource, the registry
-    fisher/
-      __init__.py       the adapter + its normalisation
-      fisher.yaml       paths and parameters
-    candor/
-      __init__.py       the adapter + its resegmentation wiring
-      candor.yaml
-      extract.py        stereo mp3 -> per-speaker 16 kHz FLAC
-    notsofar/
-      __init__.py       the adapter (close-talk track only)
-      notsofar.yaml
-      manifest.py       raw release tree -> Lhotse-style manifests
-    openyap/
-      __init__.py       the adapter (duplex: one 48 kHz FLAC per speaker)
-      openyap.yaml
+    duplex/             the duplex layout (one FLAC + word JSON per side), shared adapter
       manifest.py       ASR word times -> utterances + manifests
-tools/                  parity_prep.sh  parity_collect.sh
+    openyap/            DuplexLayout as is
+    sssd/               DuplexLayout + extract.py (stereo FLAC -> duplex layout)
+    candor/             turn tables (Delta) or the duplex layout (ABCI)
+      extract.py        stereo mp3 -> per-speaker 16 kHz FLAC (Delta)
+      from_tar.py       Candor.tar -> duplex layout (ABCI)
+    fisher/             + from_cuts.py (ABCI: MFA cut manifest + Sidon audio -> manifests)
+    notsofar/           close-talk track only; + manifest.py (raw release tree -> manifests)
+configs/
+  abci/<corpus>.yaml    ABCI paths for every corpus (packaged YAMLs are Delta paths)
+  abci/sidon/           the same with `audio.use: restored`
+  abci/legacy/          the finished standalone relabel runs, read only
+  shards/<corpus>/      shard lists of those runs
+jobs/abci/              PBS jobs: prepare, restore, dnsmos, relabel_*, omniio, submit_relabel.sh
+tools/                  parity_prep.sh  parity_collect.sh  parity_relabel.sh
                         smoke_notsofar.sh  make_notsofar_fixture.py
-                        restore_dnsmos.sbatch   (GPU: restore, DNSMOS raw + restored)
-                        align_collect.sbatch    (CPU: mfa align, collect)
+                        restore_dnsmos.sbatch  align_collect.sbatch   (Delta)
+                        pilot/   frozen scripts behind the relabel pilot decisions
+docs/                   relabel full run plan, saved model cards
 ```
-
-Nothing in `core/` knows a corpus name. Everything a corpus does differently is
-either in its directory or in its YAML — that split is what the extraction was
-for.
-
 ## The one abstraction
 
 ```python
@@ -61,7 +72,16 @@ class Channel:
     turns: list[tuple[float, float, str]]   # (start, end, normalized text)
     group: str        # recording id; channels of one recording share a shard
     group_index: int  # recording ordinal -> round-robin shard
+    words: list[tuple[float, float, str]] | None  # reference word times, if the release has them
+    session: str | None  # conversation, when wider than `group` (NOTSOFAR meetings)
 ```
+
+`words` come from the supervisions' `alignment.word`: ASR words (OpenYAP,
+SSSD, CANDOR), ground truth word timing (NOTSOFAR) or an earlier MFA
+alignment (Fisher on ABCI). Stages call `source.channels(audio=...)`, which
+swaps in the Sidon output under `audio.restored_dir` when `audio.use` (or the
+`audio` argument) is `restored`. Restored audio is sample exact against the
+raw file, so turns and word times carry over unchanged.
 
 A corpus adapter yields these and supplies three small rules: `normalize(text)`,
 `supervisions` (the manifest alignments attach back to), and `stem_key(stem) ->
@@ -92,6 +112,11 @@ the lines it changes.
 duplexdataprep config candor                       # print the resolved config
 duplexdataprep config candor --config mine.yaml
 ```
+
+A config can start from another with `extends: <path>` (relative to the file),
+and then lists only what it changes. `configs/abci/sidon/*.yaml` and
+`configs/abci/legacy/*.yaml` are built this way on top of `configs/abci/*.yaml`.
+On ABCI the job scripts set `DUPLEXDATAPREP_CONFIG_DIR=configs/abci`.
 
 CANDOR's `variant` (`audiophile` | `cliffhanger` | `backbiter`) is substituted
 into the supervisions filename, so switching turn tables is a one-line edit.
@@ -134,12 +159,191 @@ Without an install, `PYTHONPATH=<this dir> python3 -m duplexdataprep ...` works 
 
 Each stage has its own dependencies, and on Delta they live in different envs, so
 nothing is installed together: `restore` needs torch/torchaudio (`sidon` env),
-`dnsmos` needs espnet's `DNSMOS_local` + onnxruntime (urgent_baselines env), `cuts`
+`dnsmos` needs onnxruntime + scipy + soundfile (urgent_baselines env), `cuts`
 needs lhotse (`fastmss` env). All of them need PyYAML.
 
 `prep` and `extract` need only PyYAML; `collect` also needs `praatio`, imported
 lazily so corpus construction never pays for it. On Delta both are in the `mfa`
 conda env.
+
+## Pseudo labels (relabel)
+
+Ported from `openyap-relabel` (pilot and full runs, 2026-11-06 to 11-09). The
+stages are corpus agnostic: `relabel streams` is the only one that calls the
+corpus adapter, and it writes one table per shard
+(`<relabel.out>/shard_XX/streams.jsonl.gz`: audio path, speaker, session,
+reference words). Every later stage reads that table.
+
+| step | what it does | env on ABCI | resource |
+|---|---|---|---|
+| `streams` | channels → stream tables; shards keep whole sessions together | data | login or CPU |
+| `segment` | 16 kHz copies, Silero VAD ∪ reference word spans, segments ≤ 30 s | granite | 1 rt_HC |
+| `nemotron` | Nemotron 3.5 Transcribe, verbatim prompt, local vLLM server | nemo-speech | 1 GPU |
+| `granite` | Granite Speech 5.0 2B, the cross check (optional) | granite | 1 GPU |
+| `filter` | cleaned Nemotron text; trusted if loose WER ≤ 10 % vs Granite or vs the reference | granite | CPU |
+| `split` | cut at reference pauses ≥ 0.5 s; one wav + one TextGrid per stream (optional, with MFA) | mfa | CPU |
+| `mfa-prep`, `mfa-dict` | OOVs → `mfa g2p` → dictionary (the job runs `mfa`) | mfa | CPU |
+| `finalize` | MFA words/phones, timing flag (median drift > 200 ms) | mfa | CPU |
+| `summary`, `dnsmos-filter`, `export` | run summary, stream filter (OVRL ≥ 2.75), Lhotse manifests | data | CPU |
+| `omniio` | OMNIIO archive of the streams (and optionally clips) + segment/stream tables | absynth | CPU |
+
+Decisions from the pilot (5 conversations, 1,492 segments, 3.4 h), kept as defaults:
+
+- The text for MFA is the cleaned Nemotron verbatim output. Tags (`<spk:N>`,
+  `<sty:...>`, `<ev:...>`) are removed, as are laughter and cut off words
+  with a trailing hyphen. A `<spk:N>` tag flags the segment. The `nearmic`
+  prompt was dropped because it deleted the speaker's own speech.
+- The reference labels lose their vote on a stream when more than 20 % of
+  their words also occur in a partner stream of the same session within 1 s.
+  This was the case for about 3 % of OpenYAP conversations. No audible partner
+  bleed was found in 201 streams.
+- MFA on the reference text gives the same timings as on the Nemotron text
+  (86 % of segments within 50 ms).
+- Splitting at pauses of 0.5 s or more reduced the share of audio in drifting
+  segments from 4.8 % to 2.1 %. The ~45 ms reference vs MFA offset is not
+  corrected.
+- DNSMOS is computed on speech only: reference word regions merged across
+  gaps < 0.5 s, regions ≥ 2 s, median over 9.01 s windows. Whole streams with
+  OVRL < 2.75 are dropped. This protocol replaced the 12 × 10 s window protocol
+  in `core.dnsmos`.
+
+### Choosing audio and stages per run
+
+Every input is assumed to be one speaker per channel already (duplex,
+telephone, close talk), so there is no separation stage. Two `relabel:` keys
+make the rest modular:
+
+```yaml
+relabel:
+  audio: raw                  # one variant for every stage, or per role:
+  # audio: {segment: raw, asr: raw, mfa: restored, dnsmos: raw, export: restored}
+  stages: {granite: true, mfa: true, dnsmos: true}
+```
+
+| role | what reads it |
+|---|---|
+| `segment` | Silero VAD |
+| `asr` | Nemotron and Granite |
+| `mfa` | `split` and MFA |
+| `dnsmos` | `duplexdataprep dnsmos` (original rate) |
+| `export` | Lhotse recordings (original rate) and the OMNIIO streams/clips |
+
+Roles left out take `audio.use`. Sidon output is sample exact against the raw
+file, so segment and word times are shared by all variants. `segment` writes
+one 16 kHz copy per variant in use (`shard_XX/audio16k_<variant>/`), so a
+mixed run doubles that storage. `streams` refuses to start if a restored file
+is missing (run `restore` first). Transcripts record their variant, and
+resuming them with another `asr` variant is refused.
+
+| stage off | effect |
+|---|---|
+| `granite: false` | no Granite job; the filter votes with the reference labels only (with no timed reference, segments over 2 words become `flag_no_vote`) |
+| `mfa: false` | no split, G2P or MFA; `final` is `ok` for trusted text, `words` empty, `drift_ms` null |
+| `dnsmos: false` | no DNSMOS job and no `dnsmos-filter`; `export` keeps every stream, OMNIIO `keep` is null |
+
+`relabel plan <corpus>` prints the resolved choice, and `submit_relabel.sh`
+and `relabel_post.sh` follow it. Runs made before this change (one variant,
+`shard_XX/audio16k/`) are still read as they are; per-stage audio on them
+needs `relabel streams --overwrite` and a new `segment`.
+
+A corpus without word times still works. Each token of a turn then spans the
+whole turn, which places segments and pauses between turns, and `drift_ms` is
+left empty for those streams.
+
+### Run on ABCI
+
+```bash
+jobs/abci/submit_relabel.sh openyap                 # prepare -> segment (+ dnsmos) -> nemotron + granite -> post -> omniio
+jobs/abci/submit_relabel.sh candor --from segment   # stream tables already written
+EXTRACT=1 jobs/abci/submit_relabel.sh sssd          # also rebuild the duplex layout from the release
+jobs/abci/submit_relabel.sh openyap --restored      # configs/abci/sidon: relabel the Sidon output
+```
+
+`prepare.sh` ingests the corpus and writes the stream tables. The ingestion
+step depends on the corpus:
+
+| corpus | ABCI source | ingestion |
+|---|---|---|
+| openyap | `datasets/OpenYAP/open-yap-1k_2026-11-05_flac_9be1f11b` | `manifest openyap` |
+| sssd | `datasets/SSSD` (16 kHz stereo + Parakeet words) | `extract sssd` → duplex layout, `manifest sssd` |
+| candor | `datasets/Candor/Candor.tar` | `extract candor --from-tar` → duplex layout, `manifest candor` |
+| fisher | `datasets/fisher` (Sidon 24 kHz sides + the Delta MFA cuts) | `manifest fisher` (`from_cuts.py`) |
+| notsofar | `datasets/NOTSOFAR1/benchmark-datasets` | `manifest notsofar` (split from the config) |
+
+The duplex layouts of SSSD and CANDOR written by the standalone run
+(`relabel/{sssd,candor}/data`) have the same format, so `extract` is skipped
+unless `EXTRACT=1`. The job writes outputs to `relabel.out`
+(`/groups/gai51740/aci19134xt/relabel/<corpus>/raw`, or `.../sidon` for
+restored audio). Per shard it writes `segments.jsonl`, `hyp_*.jsonl`,
+`filtered.jsonl`, `mfa/` and `final/{segments.jsonl, textgrids/, summary.md}`.
+For the whole run it writes `summary.md`, `dnsmos_speech_streams.csv`,
+`dnsmos_filter.{tsv,md}` and `<corpus>_relabel_{recordings,supervisions}.jsonl.gz`.
+The export feeds `cuts`:
+
+```bash
+duplexdataprep cuts openyap --recordings <out>/openyap_relabel_recordings.jsonl.gz \
+    --supervisions <out>/openyap_relabel_supervisions.jsonl.gz --resample 16000 --out-dir <dir>
+```
+
+### OMNIIO archive
+
+`relabel omniio` (`jobs/abci/omniio.sh`, chained after `post`) writes the
+labelled corpus in the group's OMNIIO format (`omniio==0.1.2`, 16 bit FLAC at
+16 kHz) to `relabel.omniio_dir`:
+
+| path | content |
+|---|---|
+| `streams/` (`blob_*.bin`, `metadata.parquet`) | one item per speaker stream, id = stream id: the 16 kHz copy the labels were made on |
+| `clips/` (with `--clips` / `CLIPS=1`) | one item per segment with `final == ok` on a kept stream, id = segment id |
+| `segments.parquet` | every segment: stream, session, speaker, recording_id, channel, start, end, final, text_status, drift_ms, text, words `[{start, end, word}]`, stream_keep, in_clips |
+| `streams.parquet` | every stream: session, speaker, recording_id, channel, duration, DNSMOS SIG/BAK/OVRL, keep, segment and ok hours |
+| `README.json` | corpus, config, run directory, audio variant, thresholds, commit |
+
+Segment times are seconds in the stream, so a duplex loader reads a span of a
+`streams/` item with `omniio.interface.audio_read(path, start_byte, size,
+start_time, end_time)`. The archives go under
+`/groups/gai51740/aci19134xt/omniio/audio/<corpus>/relabel_<audio>`, not the
+shared `AUD/corpora/OMNIIO`, because Fisher is LDC data and the licences of
+the others have not been checked for sharing. Share them with `setfacl`. A
+rerun appends only the ids that are not yet in an archive.
+
+### The finished standalone runs
+
+`configs/abci/legacy/{openyap,sssd,candor}.yaml` point at the outputs of the
+2026-11 runs. Their rows are keyed (conv, spk), and each adapter's
+`legacy_stream` maps them to stream ids, so `summary`, `dnsmos-filter` and
+`export` read them without a rerun, and so does `omniio` (their 16 kHz copies
+are `audio16k/<conv>_<spk>.wav`). The other stages refuse them. Export needs
+the corpus manifests (`duplexdataprep manifest <corpus>`).
+
+| corpus | segment audio | ok | ok hours in streams with OVRL ≥ 2.75 |
+|---|---|---|---|
+| OpenYAP, 3,204 streams | 1,120.6 h | 917.4 h (81.9 %) | 862.4 h |
+| SSSD, 3,174 streams | 782.9 h | 650.6 h (83.1 %) | 537.5 h |
+| CANDOR, 3,312 streams | 1,093.2 h | 787.3 h (72.0 %) | 513.0 h |
+
+## Sidon on any corpus
+
+`restore` runs on every corpus with a `restore:` section and
+`audio.restored_dir`. The output is `<restored_dir>/<file_id>.flac`, sample
+exact against the input. With `audio.use: restored` (or `configs/abci/sidon`)
+every later stage reads the restored files: `relabel`, `prep`, `dnsmos` and the
+export's recordings. To restore only some relabel stages, set `relabel.audio`
+per role instead (see [Choosing audio and stages per run](#choosing-audio-and-stages-per-run)).
+On ABCI:
+
+```bash
+qsub -v RTYPE=rt_HG,CORPUS=sssd,SHARD=0,N_SHARDS=2 -o <log> jobs/abci/restore.sh   # one GPU per shard
+jobs/abci/submit_relabel.sh sssd --restored
+```
+
+The Sidon checkpoints are not on ABCI yet. Copy
+`/scratch/bbjs/cornell2/fisher/sidon_ckpt/{feature_extractor,decoder}_cuda.pt`
+from Delta to `/groups/gai51740/aci19134xt/models/sidon/`. The ABCI configs set
+`restore.gate: false`. The gate attenuates everything outside the reference
+word times, which is the speech the reference ASR missed and the relabel step
+is meant to recover. Fisher on ABCI is already restored and has no `restore:`
+section.
 
 ## Parity
 
@@ -151,6 +355,7 @@ tools/parity_prep.sh    candor 20 4
 tools/parity_collect.sh fisher          # one aligned shard
 tools/parity_collect.sh candor
 tools/smoke_notsofar.sh                 # fixture-based; no legacy script exists
+qsub -o <log> tools/parity_relabel.sh   # ABCI, CPU: relabel vs the standalone openyap-relabel run
 ```
 
 `parity_prep.sh` builds the same subset with `scripts/prep_<corpus>.py` and with
@@ -158,6 +363,11 @@ tools/smoke_notsofar.sh                 # fixture-based; no legacy script exists
 targets count, not just their presence) and compares the JSON reports key by
 key. `parity_collect.sh` runs both collectors over an already-aligned shard and
 compares uncompressed manifest bytes plus every report key except `output`.
+`parity_relabel.sh` reruns segment, filter, split, MFA, finalize and DNSMOS on
+conversations of the finished OpenYAP run. It does not rerun the GPU stages:
+the old run's Nemotron and Granite outputs are copied in, so each later stage
+gets the same inputs as before. It then compares each stage's output row by
+row, exports the finished run, and smoke tests ingestion of the other four corpora.
 
 Measured on this tree:
 
@@ -170,6 +380,9 @@ Measured on this tree:
 | collect candor, `out/candor/shard000` (84 grids) | 35,017 supervisions, md5 `745f0d24…`, 99.5 % word coverage |
 | smoke notsofar, 2 sessions × 3 speakers (fixture) | 22 contract assertions, all pass |
 | notsofar `dev_set`, real data | 201 TextGrids, 9,674 utterances, 0 markers surviving, 201 distinct tiers |
+| relabel openyap, 3 conversations (6 streams) vs the standalone run | 220/220 segments with identical boundaries and reference text; filter status, cleaned text and final status identical for all 220; MFA word starts: median and p95 difference 0 ms, max 160 ms |
+| DNSMOS on the same 6 streams | identical regions; OVRL within 0.02 on streams with ≥ 170 s of speech, up to 0.11 on a stream with 22 s. The word times in the manifests are rounded to 1 ms, and on that stream a one sample shift of two region edges alone changes OVRL from 2.203 to 2.092 |
+| ingestion smoke test, 2 recordings each | sssd, candor (layout), fisher (from cuts), notsofar (dev_set): manifest, streams with word times, DNSMOS |
 
 Any corpus added later should land with the same kind of check against whatever
 it replaces.
@@ -184,9 +397,12 @@ it replaces.
 | `corpora.fisher` | ported |
 | `corpora.candor` (+ `extract.py`) | ported |
 | `corpora.notsofar` (+ `manifest.py`) | ported, run on the real `dev_set` (36 sessions / 201 channels) |
-| `corpora.openyap` (+ `manifest.py`) | new; pilot run end to end (4 conversations → 10 FastMSS meetings) |
-| `core.restore` — Sidon | ported from the Fisher restorer, any input rate; pilot 84x RT on A100 |
-| `core.dnsmos` | ported from `dnsmos_sessions.py`; speech regions from each channel's own turns |
+| `corpora.openyap` | new; pilot run end to end (4 conversations → 10 FastMSS meetings); now `corpora.duplex` |
+| `corpora.duplex` (+ `manifest.py`), `corpora.sssd` | the shared duplex layout adapter; SSSD added |
+| `relabel` | ported from `openyap-relabel`; full runs on OpenYAP, SSSD, CANDOR (standalone); parity on OpenYAP |
+| ABCI ingestion | candor `from_tar.py`, fisher `from_cuts.py`, notsofar raw tree; smoke tested |
+| `core.restore` — Sidon | ported from the Fisher restorer, any input rate; pilot 84x RT on A100; any corpus via `audio.restored_dir` |
+| `core.dnsmos` | replaced by the relabel speech only protocol (CPU, one CSV per corpus) |
 | `core.cuts` — CutSets in FastMSS's convention | ported from `build_cutsets.py` |
 | `corpora.librispeech` | next |
 | `core.gating` | a post-restoration gate lives in `core.restore` (floor, not zero); see below |

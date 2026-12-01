@@ -115,7 +115,8 @@ def session_id(split: str, session: str, ct_stem: str) -> str:
 
 def build_manifests(source, split=None, out_dir=None, limit=0, report=None,
                     log=print) -> dict:
-    """Write `<out_dir>/notsofar_{recordings,supervisions}_<split>.jsonl.gz`."""
+    """Write `manifests.recordings` / `manifests.supervisions` (with `{split}`
+    filled in) under `<out_dir>` (default `manifests.dir`)."""
     cfg = source.config
     if cfg.get("mic", "near") != "near":
         raise ValueError(
@@ -200,8 +201,9 @@ def build_manifests(source, split=None, out_dir=None, limit=0, report=None,
             stats["speakers"].add(spk)
             stats["speaker_aliases"].add(alias)
 
-    rec_path = out_dir / f"notsofar_recordings_{split}.jsonl.gz"
-    sup_path = out_dir / f"notsofar_supervisions_{split}.jsonl.gz"
+    names = cfg["manifests"]
+    rec_path = out_dir / names.get("recordings", "notsofar_recordings_{split}.jsonl.gz").format(split=split)
+    sup_path = out_dir / names.get("supervisions", "notsofar_supervisions_{split}.jsonl.gz").format(split=split)
     write_jsonl(rec_path, recordings)
     write_jsonl(sup_path, supervisions)
 

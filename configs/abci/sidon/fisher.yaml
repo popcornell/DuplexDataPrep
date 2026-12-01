@@ -1,0 +1,2 @@
+# Fisher on ABCI is already Sidon-restored (24 kHz): same as ../fisher.yaml.
+extends: ../fisher.yaml

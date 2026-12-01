@@ -16,7 +16,7 @@ from pathlib import Path
 
 from ...core.manifests import channels_of, load_jsonl
 from ...core.segments import is_alignable
-from ..base import Channel, ChannelSource, register
+from ..base import Channel, ChannelSource, lhotse_words, register
 
 # Fisher writes acronyms as "u._s." / "t._v." -- one letter per spoken token.
 _ACRONYM = re.compile(r"\b(?:[a-z]\._)+[a-z]\.?")
@@ -76,6 +76,7 @@ class Fisher(ChannelSource):
         print(f"[fisher] {len(recs)} recordings", flush=True)
 
         turns: dict[tuple, list] = defaultdict(list)
+        words: dict[tuple, list] = defaultdict(list)
         speakers: dict[tuple, str] = {}
         n_sup = n_dropped = 0
         for s in load_jsonl(self.supervisions_path):
@@ -83,6 +84,7 @@ class Fisher(ChannelSource):
             if rid not in recs:
                 continue
             n_sup += 1
+            words[(rid, s["channel"])].extend(lhotse_words(s))
             text = self.normalize(s["text"])
             if not is_alignable(text):
                 n_dropped += 1
@@ -113,7 +115,20 @@ class Fisher(ChannelSource):
                     turns=turns[key],
                     group=rid,
                     group_index=rec["index"],
+                    words=sorted(words[key]) or None,
                 )
+
+    # ------------------------------------------------------- manifest stage
+
+    def build_manifests(self, **kwargs) -> dict:
+        """Only with `from_cuts:` (ABCI): see `from_cuts.py`."""
+        if not self.config.get("from_cuts"):
+            return super().build_manifests(**kwargs)
+        from .from_cuts import build_from_cuts
+        return build_from_cuts(self, **kwargs)
+
+    def legacy_stream(self, conv: str, spk: str) -> str:
+        return f"{conv}-{spk.upper()}"
 
     # ------------------------------------------------------------- collect
 

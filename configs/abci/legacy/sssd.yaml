@@ -1,0 +1,8 @@
+# The finished standalone openyap-relabel run for sssd (2026-11), read-only:
+#   duplexdataprep relabel {summary,dnsmos-filter,export} sssd --config configs/abci/legacy/sssd.yaml
+# Its rows are keyed (conv, spk); the adapter maps them to stream ids.
+extends: ../sssd.yaml
+relabel:
+  out: /groups/gai51740/aci19134xt/relabel/sssd/full
+  dnsmos_csv: /groups/gai51740/aci19134xt/relabel/sssd/dnsmos_speech_streams.csv
+  omniio_dir: /groups/gai51740/aci19134xt/omniio/audio/sssd/relabel_raw_2026-11

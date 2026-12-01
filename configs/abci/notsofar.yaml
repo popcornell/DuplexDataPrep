@@ -1,0 +1,52 @@
+# NOTSOFAR-1 on ABCI: the raw benchmark release (train/dev/eval, 240825.1).
+# `duplexdataprep manifest notsofar` builds manifests from it first.
+# Close-talk only (see the packaged notsofar.yaml). Relabel shards keep the
+# close-talk mics of one meeting together (Channel.session).
+name: notsofar
+
+root: /groups/gai51740/aci19134xt/datasets/NOTSOFAR1/benchmark-datasets
+split: train_set          # train_set | dev_set | eval_set
+version: auto
+mic: near
+
+manifests:
+  dir: /groups/gai51740/aci19134xt/duplexdataprep/manifests
+  recordings: "notsofar_recordings_{split}.jsonl.gz"
+  supervisions: "notsofar_supervisions_{split}.jsonl.gz"
+
+prep:
+  n_shards: 8
+
+audio:
+  mode: in_place
+  use: raw
+  restored_dir: /groups/gai51740/aci19134xt/duplexdataprep/audio/notsofar_sidon24k
+  restored_ext: .flac
+
+speaker_scope: session
+keep_word_timing: true
+
+text:
+  strip_all_markers: true
+  strip_markers: []
+
+warn_turn_over: 20.0
+
+restore:            # see openyap.yaml for the checkpoints and why the gate is off
+  feature_extractor: /groups/gai51740/aci19134xt/models/sidon/feature_extractor_cuda.pt
+  decoder: /groups/gai51740/aci19134xt/models/sidon/decoder_cuda.pt
+  out_sr: 24000
+  gate: false
+
+dnsmos:
+  model: /groups/gai51740/aci19134xt/models/dnsmos/sig_bak_ovr.onnx
+  merge_gap: 0.5
+  min_region: 2.0
+
+relabel:
+  out: /groups/gai51740/aci19134xt/relabel/notsofar/train_set/raw   # one run dir per split
+  n_shards: 8
+  granite:
+    model: /groups/gai51740/aci19134xt/models/granite-speech-5.0-2b
+  min_ovr: 2.75
+  omniio_dir: /groups/gai51740/aci19134xt/omniio/audio/notsofar/train_set/relabel_raw   # private dir, share with setfacl

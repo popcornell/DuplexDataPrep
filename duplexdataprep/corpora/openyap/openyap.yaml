@@ -44,7 +44,7 @@ audio:
   # `raw` points prep straight at the 48 kHz release.
   use: restored
   restored_dir: /scratch/bbjs/cornell2/MFA/audio/openyap_sidon24k
-  ext: .flac
+  restored_ext: .flac
 
 prep:
   n_shards: 40
@@ -68,9 +68,10 @@ restore:
   gate_fade_ms: 20.0
   gate_floor_db: -60.0
 
-# DNSMOS P.835 over speech-dense windows (`duplexdataprep dnsmos openyap`, urgent env).
-# 12 x 10 s is the Fisher protocol; keep one protocol per corpus.
+# DNSMOS P.835 on speech only (`duplexdataprep dnsmos openyap`, CPU; needs
+# onnxruntime + scipy + soundfile). Regions = reference words merged across
+# gaps < merge_gap, kept if >= min_region; median over 9.01 s windows.
 dnsmos:
-  model_dir: /scratch/bbjs/cornell2/temp_dahee_eval/urgent_baselines/track1/eval/DNSMOS
-  windows: 12
-  win_sec: 10.0
+  model: /scratch/bbjs/cornell2/temp_dahee_eval/urgent_baselines/track1/eval/DNSMOS/sig_bak_ovr.onnx
+  merge_gap: 0.5
+  min_region: 2.0

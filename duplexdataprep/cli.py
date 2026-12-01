@@ -15,6 +15,87 @@ from .core.prep import build_corpus
 from .corpora import available, get_source
 
 
+RELABEL_STEPS = ["streams", "segment", "nemotron", "granite", "filter", "split", "mfa-prep",
+                 "mfa-dict", "finalize", "summary", "dnsmos-filter", "export", "omniio", "paths", "plan"]
+
+
+def run_relabel(source, a):
+    """One relabel step; per-shard steps loop over `--shards`."""
+    from .relabel.config import relabel_config, shard_dirs
+    cfg = relabel_config(source)
+    if a.step == "plan":        # what the jobs read: audio per stage, enabled stages
+        from .relabel.config import copy_variants
+        return {"audio": cfg["audio"], "stages": cfg["stages"], "copies_16k": copy_variants(cfg),
+                "out": str(cfg["out"]), "dnsmos_csv": str(cfg["dnsmos_csv"])}
+    if a.step == "streams":
+        from .relabel.streams import write_streams
+        return write_streams(source, cfg, limit=a.limit, overwrite=a.overwrite)
+    if a.step == "summary":
+        from .relabel.report import summary
+        return summary(source, cfg, final_dir=a.final_dir)
+    if a.step == "dnsmos-filter":
+        if not cfg["stages"]["dnsmos"]:
+            raise SystemExit("relabel dnsmos-filter: relabel.stages.dnsmos is false")
+        from .relabel.report import dnsmos_filter
+        return dnsmos_filter(source, cfg, final_dir=a.final_dir)
+    if a.step == "export":
+        from .relabel.export import export
+        return export(source, cfg, statuses=tuple(a.statuses.split(",")),
+                      use_dnsmos=not a.no_dnsmos, final_dir=a.final_dir)
+
+    if a.step == "omniio":
+        from .relabel.omniio import write_omniio
+        return write_omniio(source, cfg, clips=a.clips, workers=a.workers, final_dir=a.final_dir)
+
+    shards = None if a.shards == "all" else [int(x) for x in a.shards.split(",")]
+    runs = shard_dirs(cfg, shards)
+    if a.step == "paths":
+        return [str(r) for r in runs]
+    if a.step in ("mfa-prep", "mfa-dict") and not a.base_dict:
+        raise SystemExit(f"relabel {a.step} needs --base-dict")
+    if a.step in ("segment", "nemotron", "granite", "split", "finalize"):
+        from .relabel.common import check_variants
+        for run in runs:
+            check_variants(run, cfg)
+    if a.step in ("split", "mfa-prep", "mfa-dict") and not cfg["stages"]["mfa"]:
+        raise SystemExit(f"relabel {a.step}: relabel.stages.mfa is false")
+    aud, stages = cfg["audio"], cfg["stages"]
+    out = []
+    for run in runs:
+        if a.step == "segment":
+            from .relabel.segment import segment_shard
+            if (run / "segments.jsonl").exists() and not a.overwrite:
+                out.append({"run": str(run), "skipped": "segments.jsonl exists"})
+                continue
+            from .relabel.config import copy_variants
+            out.append(segment_shard(run, cfg["segment"], variants=copy_variants(cfg),
+                                     vad_variant=aud["segment"], workers=a.workers))
+        elif a.step == "nemotron":
+            from .relabel.asr import run_nemotron
+            out.append(run_nemotron(run, cfg["nemotron"], variant=aud["asr"]))
+        elif a.step == "granite":
+            from .relabel.asr import run_granite
+            out.append(run_granite(run, cfg["granite"], variant=aud["asr"]))
+        elif a.step == "filter":
+            from .relabel.filter import filter_shard
+            out.append(filter_shard(run, cfg["filter"], cfg["nemotron"].get("prompt", "verbatim"),
+                                    use_granite=stages["granite"]))
+        elif a.step == "split":
+            from .relabel.split import split_shard
+            out.append(split_shard(run, cfg["split"], variant=aud["mfa"]))
+        elif a.step == "mfa-prep":
+            from .relabel.mfa import prep_oov
+            out.append(prep_oov(run, a.base_dict))
+        elif a.step == "mfa-dict":
+            from .relabel.mfa import build_dict
+            out.append(build_dict(run, a.base_dict))
+        elif a.step == "finalize":
+            from .relabel.finalize import finalize_shard
+            out.append(finalize_shard(run, cfg["finalize"], final_dir=a.final_dir,
+                                      variant=aud["segment"], use_mfa=stages["mfa"]))
+    return out
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="duplexdataprep")
     sub = ap.add_subparsers(dest="stage", required=True)
@@ -40,13 +121,15 @@ def main(argv=None) -> int:
     c.add_argument("--phones", action="store_true", help="also emit phone alignments")
     c.add_argument("--report", default=None)
 
-    e = sub.add_parser("extract", help="materialise per-speaker audio (corpus-specific)")
+    e = sub.add_parser("extract", help="materialise per-speaker audio (candor, sssd)")
     corpus_args(e)
     e.add_argument("--shard", type=int, default=0)
     e.add_argument("--n-shards", type=int, default=1)
     e.add_argument("--jobs", type=int, default=8)
     e.add_argument("--limit", type=int, default=0)
     e.add_argument("--overwrite", action="store_true")
+    e.add_argument("--from-tar", action="store_true",
+                   help="candor: read Candor.tar (`tar:`) into the duplex layout (`layout_root:`)")
     e.add_argument("--report", default=None)
 
     m = sub.add_parser("manifest",
@@ -69,15 +152,16 @@ def main(argv=None) -> int:
     r.add_argument("--overwrite", action="store_true")
     r.add_argument("--report", default=None)
 
-    d = sub.add_parser("dnsmos", help="DNSMOS P.835 per speaker channel")
+    d = sub.add_parser("dnsmos", help="DNSMOS P.835 per speaker channel, speech only (CPU)")
     corpus_args(d)
-    d.add_argument("--out", required=True, help="JSON results (resumable)")
+    d.add_argument("--out", default=None,
+                   help="CSV (+ .details.jsonl.gz); resumable. Default: relabel.dnsmos_csv")
     d.add_argument("--shard", type=int, default=0)
     d.add_argument("--n-shards", type=int, default=1)
     d.add_argument("--limit", type=int, default=0, help="only the first N recordings")
-    d.add_argument("--audio", default=None,
-                   help="corpus-specific audio variant, e.g. openyap `raw`|`restored`")
-    d.add_argument("--device", default="cuda")
+    d.add_argument("--audio", default=None, choices=["raw", "restored"],
+                   help="default: relabel.audio.dnsmos, else audio.use")
+    d.add_argument("--workers", type=int, default=32)
     d.add_argument("--no-resume", action="store_true")
 
     k = sub.add_parser("cuts", help="MFA supervisions -> FastMSS-ready CutSets (lhotse)")
@@ -96,8 +180,27 @@ def main(argv=None) -> int:
     s = sub.add_parser("config", help="print the resolved config for a corpus")
     corpus_args(s)
 
+    rl = sub.add_parser("relabel", help="pseudo-labels: re-transcribe, filter, align (see README)")
+    rl.add_argument("step", choices=RELABEL_STEPS)
+    corpus_args(rl)
+    rl.add_argument("--shards", default="all", help="`all` or a comma list, e.g. 0,3")
+    rl.add_argument("--workers", type=int, default=32, help="segment: CPU worker processes")
+    rl.add_argument("--limit", type=int, default=0, help="streams: only the first N recordings")
+    rl.add_argument("--overwrite", action="store_true", help="streams/segment: rebuild existing")
+    rl.add_argument("--base-dict", default=None, help="mfa-prep/mfa-dict: pretrained MFA dictionary")
+    rl.add_argument("--final-dir", default="final")
+    rl.add_argument("--statuses", default="ok", help="export: comma list of final statuses to keep")
+    rl.add_argument("--no-dnsmos", action="store_true", help="export: ignore the DNSMOS stream filter")
+    rl.add_argument("--clips", action="store_true",
+                    help="omniio: also archive the ok segments of kept streams as clips")
+
     a = ap.parse_args(argv)
     source = get_source(a.corpus, config=a.config)
+
+    if a.stage == "relabel":
+        stats = run_relabel(source, a)
+        print(json.dumps(stats, indent=2, default=str), flush=True)
+        return 0
 
     if a.stage == "prep":
         n_shards = a.n_shards or source.config.get("prep", {}).get("n_shards", 60)
@@ -114,11 +217,16 @@ def main(argv=None) -> int:
             print(f"[duplexdataprep] {exc}", file=sys.stderr)
             return 2
     elif a.stage == "extract":
-        if a.corpus != "candor":
+        if a.corpus == "candor" and a.from_tar:
+            from .corpora.candor.from_tar import extract_from_tar as extract
+        elif a.corpus == "candor":
+            from .corpora.candor.extract import extract
+        elif a.corpus == "sssd":
+            from .corpora.sssd.extract import extract
+        else:
             print(f"[duplexdataprep] {a.corpus} audio needs no extraction step",
                   file=sys.stderr)
             return 2
-        from .corpora.candor.extract import extract
         stats = extract(source, shard=a.shard, n_shards=a.n_shards, jobs=a.jobs,
                         limit=a.limit, overwrite=a.overwrite, report=a.report)
     elif a.stage == "restore":
@@ -134,8 +242,18 @@ def main(argv=None) -> int:
             return 1
     elif a.stage == "dnsmos":
         from .core.dnsmos import score
-        stats = score(source, a.out, shard=a.shard, n_shards=a.n_shards, limit=a.limit,
-                      audio=a.audio, device=a.device, resume=not a.no_resume)
+        from .relabel.config import relabel_config
+        rcfg = None
+        if a.out is None or a.audio is None:
+            try:
+                rcfg = relabel_config(source)
+            except ValueError:          # no relabel.out: only fatal without --out
+                if a.out is None:
+                    raise
+        out = a.out or rcfg["dnsmos_csv"]
+        audio = a.audio or (rcfg["audio"]["dnsmos"] if rcfg else None)
+        stats = score(source, out, shard=a.shard, n_shards=a.n_shards, limit=a.limit,
+                      audio=audio, workers=a.workers, resume=not a.no_resume)
     elif a.stage == "cuts":
         from .core.cuts import build_cuts
         blocked = set()

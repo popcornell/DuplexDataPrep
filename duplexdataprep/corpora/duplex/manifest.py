@@ -1,12 +1,19 @@
-"""OpenYAP-1K release -> Lhotse-style manifests.
+"""Duplex layout -> Lhotse-style manifests.
 
-The release has no turn table: each speaker channel ships a flat list of ASR
+The layout (OpenYAP-1K's, and what `extract sssd` / `extract candor --from-tar`
+write) is one directory per conversation:
+
+    <root>/<conv>/meta.json                      speaker ids (speaker_{a,b}_id or speaker_{a,b})
+    <root>/<conv>/speaker_{a,b}.flac             one mono FLAC per speaker, shared timeline
+    <root>/<conv>/speaker_{a,b}_transcript.json  {"words": [{word, start, end, type}]}
+
+There is no turn table: each speaker channel ships a flat list of ASR
 word times. Utterances are built here, once, because `collect` later buckets
 MFA's words back into exactly these spans -- the supervision manifest *is* the
 segmentation, and prep must not re-derive it.
 
     duplexdataprep manifest openyap                 # every complete conversation
-    duplexdataprep manifest openyap --limit 5       # pilot
+    duplexdataprep manifest sssd --limit 5          # pilot
 
 Writes three files under `manifests.dir`:
 
@@ -50,7 +57,7 @@ def flac_info(path: Path) -> tuple[int, int, int]:
     return rate, channels, total
 
 
-def utterances(words, duration, pause_split, max_dur, min_gap, pad):
+def utterances(words, duration, pause_split, max_dur, min_gap, pad, word_types=("word",)):
     """ASR words -> [(start, end, text, word_alignment)] in recording time.
 
     A pause of `pause_split` or more ends an utterance; over-long ones are cut
@@ -60,7 +67,7 @@ def utterances(words, duration, pause_split, max_dur, min_gap, pad):
     """
     items = []
     for w in words:
-        if w.get("type", "word") != "word":
+        if w.get("type", "word") not in word_types:
             continue
         text = str(w.get("word", "")).strip()
         if not text:
@@ -109,6 +116,8 @@ def utterances(words, duration, pause_split, max_dur, min_gap, pad):
 
 
 def build_manifests(source, split=None, out_dir=None, limit=0, report=None) -> dict:
+    """`source` supplies root, manifest_dir/manifest_names, segment_cfg,
+    keep_word_timing, file_id(cid, side) and (optionally) restored_dir."""
     root = source.root
     out = Path(out_dir) if out_dir else source.manifest_dir
     seg = source.segment_cfg
@@ -150,21 +159,23 @@ def build_manifests(source, split=None, out_dir=None, limit=0, report=None) -> d
             for ch, x in enumerate(SIDES)]})
         out_sr = source.restore_cfg.get("out_sr", 24000)
         n_out = int(round(n * out_sr / sr))
-        recs_restored.append({**base, "sampling_rate": out_sr, "num_samples": n_out,
-                              "duration": n_out / out_sr, "sources": [
-            {"type": "file", "channels": [ch],
-             "source": str(source.restored_path(cid, x))}
-            for ch, x in enumerate(SIDES)]})
+        if source.restored_dir is not None:
+            recs_restored.append({**base, "sampling_rate": out_sr, "num_samples": n_out,
+                                  "duration": n_out / out_sr, "sources": [
+                {"type": "file", "channels": [ch],
+                 "source": str(source.restored_path(source.file_id(cid, x)))}
+                for ch, x in enumerate(SIDES)]})
 
         for ch, x in enumerate(SIDES):
             tr = json.loads((conv / f"speaker_{x}_transcript.json").read_text())
             words = tr.get("words") or []
             n_words += len(words)
-            speaker = meta.get(f"speaker_{x}_id") or f"{cid}_{x}"
+            speaker = (meta.get(f"speaker_{x}_id") or meta.get(f"speaker_{x}")
+                       or f"{cid}_{x}")
             utts = utterances(words, duration, seg["pause_split"], seg["max_dur"],
-                              seg["min_gap"], seg["pad"])
+                              seg["min_gap"], seg["pad"], seg.get("word_types", ("word",)))
             for k, (s, e, text, align) in enumerate(utts):
-                sup = {"id": f"{cid}-{x}-{k:05d}", "recording_id": cid,
+                sup = {"id": f"{source.file_id(cid, x)}-{k:05d}", "recording_id": cid,
                        "start": s, "duration": round(e - s, 3), "channel": ch,
                        "text": text, "language": "English", "speaker": speaker}
                 if source.keep_word_timing:
@@ -173,11 +184,12 @@ def build_manifests(source, split=None, out_dir=None, limit=0, report=None) -> d
 
     paths = {
         "recordings": out / source.manifest_names["recordings"],
-        "recordings_restored": out / source.manifest_names["recordings_restored"],
         "supervisions": out / source.manifest_names["supervisions"],
     }
+    if recs_restored:
+        paths["recordings_restored"] = out / source.manifest_names["recordings_restored"]
+        write_jsonl(paths["recordings_restored"], recs_restored)
     write_jsonl(paths["recordings"], recs)
-    write_jsonl(paths["recordings_restored"], recs_restored)
     write_jsonl(paths["supervisions"], sups)
 
     durs = [s["duration"] for s in sups]
@@ -193,7 +205,7 @@ def build_manifests(source, split=None, out_dir=None, limit=0, report=None) -> d
         "segment": seg,
         "outputs": {k: str(v) for k, v in paths.items()},
     }
-    print(f"[openyap] {len(recs)} conversations ({len(skipped)} skipped) -> "
+    print(f"[{source.name}] {len(recs)} conversations ({len(skipped)} skipped) -> "
           f"{len(sups)} utterances, {stats['supervision_hours']} h of speech", flush=True)
     if report:
         Path(report).write_text(json.dumps(stats, indent=2))

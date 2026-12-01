@@ -30,7 +30,7 @@ from pathlib import Path
 
 from ...core.manifests import channels_of, load_jsonl
 from ...core.segments import is_alignable
-from ..base import Channel, ChannelSource, register
+from ..base import Channel, ChannelSource, lhotse_words, register
 
 # NOTSOFAR annotates with angle-bracket tags of two shapes: standalone markers
 # (`<ST/>`, `<FILL/>`, `<FILLlaugh/>`, `<UNKNOWN/>`, `<BA/>`, `<ISSUE/>`,
@@ -116,6 +116,7 @@ class Notsofar(ChannelSource):
         print(f"[notsofar] {len(recs)} close-talk channels ({self.split})", flush=True)
 
         turns: dict[tuple, list] = defaultdict(list)
+        words: dict[tuple, list] = defaultdict(list)
         speakers: dict[tuple, str] = {}
         n_sup = n_dropped = n_long = 0
         for s in load_jsonl(self.supervisions_path):
@@ -123,6 +124,7 @@ class Notsofar(ChannelSource):
             if rid not in recs:
                 continue
             n_sup += 1
+            words[(rid, s["channel"])].extend(lhotse_words(s))
             text = self.normalize(s["text"])
             if not is_alignable(text):
                 n_dropped += 1
@@ -156,6 +158,8 @@ class Notsofar(ChannelSource):
                     turns=turns[key],
                     group=rid,            # one speaker per recording already
                     group_index=rec["index"],
+                    words=sorted(words[key]) or None,
+                    session=rid.rsplit("__", 1)[0],   # split__session: the meeting
                 )
 
     # ------------------------------------------------------------- collect
