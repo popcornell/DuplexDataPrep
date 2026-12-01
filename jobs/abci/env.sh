@@ -25,5 +25,13 @@ mkdir -p "$LOG"
 shard_list() {    # relabel shard dirs of this corpus/config, one per line
   $PY_DATA -m duplexdataprep relabel paths "$CORPUS" --shards "$SHARDS" | $PY_DATA -c 'import json,sys; print("\n".join(json.load(sys.stdin)))'
 }
+plan_get() {      # plan_get stages.granite -> 1/0; plan_get audio.asr -> raw|restored (relabel plan of this corpus)
+  $PY_DATA -m duplexdataprep relabel plan "$CORPUS" | $PY_DATA -c '
+import json, sys
+v = json.load(sys.stdin)
+for k in sys.argv[1].split("."):
+    v = v[k]
+print(int(v) if isinstance(v, bool) else v)' "$1"
+}
 stamp() { echo "[$(date '+%F %T')] $*"; }
 stamp "job ${PBS_JOBID:-local} on $(hostname); corpus $CORPUS; config $DUPLEXDATAPREP_CONFIG_DIR"

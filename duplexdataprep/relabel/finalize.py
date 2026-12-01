@@ -9,6 +9,9 @@ Per segment:
                or "flag_timing"
 No offset correction (the ~45 ms reference-vs-MFA offset was judged acceptable).
 
+With relabel.stages.mfa false there is no alignment: final = "ok" for trusted
+text, words and phones stay empty, drift_ms is None.
+
 Writes final/segments.jsonl (words as [start, end, word], stream time),
 final/textgrids/<stream>.TextGrid (tiers words, phones, segments = final status)
 and final/summary.md. Needs praatio + soundfile (mfa env).
@@ -28,7 +31,8 @@ norm = lambda w: re.sub(r"[^a-z']", "", w.lower())  # noqa: E731
 SKIP = {"", "<eps>", "sil", "spn"}
 
 
-def finalize_shard(run, cfg, final_dir="final", log=print) -> dict:
+def finalize_shard(run, cfg, final_dir="final", variant="raw", use_mfa=True, log=print) -> dict:
+    """`variant`: any 16 kHz copy of the shard (only its duration is read)."""
     import soundfile as sf
     from praatio import textgrid
 
@@ -39,8 +43,9 @@ def finalize_shard(run, cfg, final_dir="final", log=print) -> dict:
     rows = read_jsonl(run / "filtered.jsonl")
     streams = load_streams(run)
     pieces = collections.defaultdict(list)
-    for p in read_jsonl(m / "split_map_stream.jsonl"):
-        pieces[p["seg"]].append(p)
+    if use_mfa:
+        for p in read_jsonl(m / "split_map_stream.jsonl"):
+            pieces[p["seg"]].append(p)
 
     aligned = {}
 
@@ -88,6 +93,8 @@ def finalize_shard(run, cfg, final_dir="final", log=print) -> dict:
             final = "empty"
         elif r["status"] != "trusted":
             final = r["status"]
+        elif not use_mfa:
+            final = "ok"
         elif not ok or not words:
             final = "flag_unaligned"
         elif drift is not None and drift > max_drift:
@@ -107,7 +114,7 @@ def finalize_shard(run, cfg, final_dir="final", log=print) -> dict:
             f.write(json.dumps(x) + "\n")
 
     for stream, s in per_stream.items():
-        dur = sf.info(str(wav16k(run, stream))).duration
+        dur = sf.info(str(wav16k(run, stream, variant))).duration
 
         def clean(iv):  # sorted, non-overlapping, inside [0, dur]
             out, last = [], 0.0
@@ -127,7 +134,8 @@ def finalize_shard(run, cfg, final_dir="final", log=print) -> dict:
 
     T = sum(x["end"] - x["start"] for x in out_rows) or 1.0
     L = [f"# Final labels ({run.name})", "",
-         f"timing flag: median |reference - MFA| start > {max_drift:.0f} ms (no offset correction applied)", "",
+         (f"timing flag: median |reference - MFA| start > {max_drift:.0f} ms (no offset correction applied)"
+          if use_mfa else "no MFA (relabel.stages.mfa: false): ok = trusted text, no word times"), "",
          "| final status | segments | % audio | of which single-word |", "|---|---|---|---|"]
     for k, n in collections.Counter(x["final"] for x in out_rows).most_common():
         xs = [x for x in out_rows if x["final"] == k]

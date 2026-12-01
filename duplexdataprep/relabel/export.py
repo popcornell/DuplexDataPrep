@@ -2,11 +2,12 @@
 
 Kept: segments whose `final` status is in `statuses` (default: ok) on streams
 that pass the DNSMOS stream filter (OVRL >= relabel.min_ovr; no score = dropped;
-`--no-dnsmos` keeps every stream). One supervision per segment, in absolute
+`--no-dnsmos` or relabel.stages.dnsmos: false keeps every stream). One supervision per segment, in absolute
 recording time, with the MFA words as `alignment.word` ([word, start,
 duration, 1.0]) and the relabel flags under `custom`.
 
-Recordings point at the audio the labels were made on (`relabel.audio`), one
+Recordings point at the `export` audio variant (relabel.audio.export) at its
+original rate, one
 recording per corpus recording with each speaker channel as a source, so
 `cuts --recordings` takes this file directly (`--resample 16000` for 24 kHz
 Sidon audio).
@@ -30,9 +31,9 @@ from .report import iter_final, row_stream, stream_scores
 def export(source, cfg, statuses=("ok",), use_dnsmos=True, final_dir="final", log=print) -> dict:
     import soundfile as sf
 
-    chans = {ch.file_id: ch for ch in source.channels(audio=cfg["audio"])}
+    chans = {ch.file_id: ch for ch in source.channels(audio=cfg["audio"]["export"])}
     keep = None
-    if use_dnsmos:
+    if use_dnsmos and cfg["stages"]["dnsmos"]:
         min_ovr = float(cfg["min_ovr"])
         keep = {k for k, v in stream_scores(source, cfg).items()
                 if v["ovr"] is not None and v["ovr"] >= min_ovr}
@@ -79,7 +80,7 @@ def export(source, cfg, statuses=("ok",), use_dnsmos=True, final_dir="final", lo
              "supervisions": out / f"{source.name}_relabel_supervisions.jsonl.gz"}
     write_jsonl(paths["recordings"], recs)
     write_jsonl(paths["supervisions"], sups)
-    stats = {"recordings": len(recs), "supervisions": len(sups),
+    stats = {"audio": cfg["audio"]["export"], "dnsmos_filter": keep is not None, "recordings": len(recs), "supervisions": len(sups),
              "hours": round(sum(s["duration"] for s in sups) / 3600, 1),
              "counts": dict(counts), "outputs": {k: str(v) for k, v in paths.items()}}
     log(json.dumps(stats, indent=2), flush=True)

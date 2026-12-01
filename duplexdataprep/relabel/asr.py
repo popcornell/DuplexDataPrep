@@ -1,6 +1,6 @@
 """Stages 2-3: Nemotron 3.5 Transcribe (primary) and Granite Speech 5.0 2B (cross-check).
 
-Both read `segments.jsonl` + `audio16k/` of a shard and append to
+Both read `segments.jsonl` + the 16 kHz copies of the `asr` audio variant and append to
 `hyp_nemotron_<prompt>.jsonl` / `hyp_granite.jsonl` ({id, text[, error]}).
 Resumable: ids already present are skipped. One GPU each.
 
@@ -36,17 +36,27 @@ PROMPTS = {
 GRANITE_PROMPT = "<|audio|>can you transcribe the speech into a written format?"
 
 
-def _done(path):
-    return {r["id"] for r in read_jsonl(path)} if os.path.exists(path) else set()
+def _done(path, variant):
+    """Ids already transcribed. Rows carry the audio variant they were made on
+    (rows without one predate per-stage audio and are accepted); resuming on
+    another variant would mix the two, so it is refused."""
+    if not os.path.exists(path):
+        return set()
+    rows = read_jsonl(path)
+    other = {r["audio"] for r in rows if r.get("audio") not in (None, variant)}
+    if other:
+        raise SystemExit(f"{path} was made on {sorted(other)} audio, relabel.audio.asr is {variant!r}: "
+                         "move it away to re-transcribe")
+    return {r["id"] for r in rows}
 
 
-def run_nemotron(run, cfg, log=print) -> dict:
+def run_nemotron(run, cfg, variant="raw", log=print) -> dict:
     from openai import OpenAI
 
     name = cfg.get("prompt", "verbatim")
     path = os.path.join(run, f"hyp_nemotron_{name}.jsonl")
     segs = load_segments(run)
-    audio = StreamAudio(run)
+    audio = StreamAudio(run, variant)
     client = OpenAI(base_url=cfg["url"], api_key="EMPTY", timeout=600)
 
     def transcribe(seg):
@@ -62,7 +72,7 @@ def run_nemotron(run, cfg, log=print) -> dict:
         )
         return r.choices[0].message.content or ""
 
-    done = _done(path)
+    done = _done(path, variant)
     todo = [s for s in segs if s["id"] not in done]
     for s in todo:            # load streams in the main thread (cache is not thread-safe on first load)
         audio.get(s)
@@ -77,7 +87,7 @@ def run_nemotron(run, cfg, log=print) -> dict:
             except Exception as e:  # noqa: BLE001 - keep going; failures are listed, re-run retries
                 text, err = None, repr(e)[:300]
                 n_err += 1
-            f.write(json.dumps({"id": s["id"], "text": text, "error": err}) + "\n")
+            f.write(json.dumps({"id": s["id"], "text": text, "error": err, "audio": variant}) + "\n")
             if i % 200 == 0:
                 f.flush()
                 log(f"[nemotron:{name}] {i}/{len(todo)}", flush=True)
@@ -87,13 +97,13 @@ def run_nemotron(run, cfg, log=print) -> dict:
     return {"run": str(run), "segments": len(todo), "errors": n_err}
 
 
-def run_granite(run, cfg, log=print) -> dict:
+def run_granite(run, cfg, variant="raw", log=print) -> dict:
     import torch
     from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
 
     path = os.path.join(run, "hyp_granite.jsonl")
     segs = load_segments(run)
-    done = _done(path)
+    done = _done(path, variant)
     todo = sorted((s for s in segs if s["id"] not in done), key=lambda s: s["end"] - s["start"])
     dev = "cuda"
     processor = AutoProcessor.from_pretrained(cfg["model"])
@@ -102,7 +112,7 @@ def run_granite(run, cfg, log=print) -> dict:
                                                       torch_dtype=torch.bfloat16).eval()
     prompt = tok.apply_chat_template([{"role": "user", "content": GRANITE_PROMPT}],
                                      tokenize=False, add_generation_prompt=True)
-    audio = StreamAudio(run)
+    audio = StreamAudio(run, variant)
     bs, mnt = int(cfg.get("batch", 16)), int(cfg.get("max_new_tokens", 400))
 
     @torch.inference_mode()
@@ -130,7 +140,7 @@ def run_granite(run, cfg, log=print) -> dict:
                         n_err += 1
                         log(f"  {s['id']} failed: {e1!r:.200}", flush=True)
             for s, t in zip(batch, texts):
-                f.write(json.dumps({"id": s["id"], "text": t}) + "\n")
+                f.write(json.dumps({"id": s["id"], "text": t, "audio": variant}) + "\n")
             f.flush()
             if (i // bs) % 20 == 0:
                 log(f"[granite] {i + len(batch)}/{len(todo)}", flush=True)

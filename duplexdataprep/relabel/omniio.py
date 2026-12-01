@@ -3,8 +3,8 @@
 Layout under `relabel.omniio_dir`:
 
     streams/blob_*.bin, streams/metadata.parquet
-        one item per speaker stream, id = stream id: the 16 kHz mono copy the
-        labels were made on (`audio16k/`), stored as 16 bit FLAC. Long form, so
+        one item per speaker stream, id = stream id: the 16 kHz mono copy of
+        the `export` audio variant (relabel.audio.export), stored as 16 bit FLAC. Long form, so
         a duplex loader can cut any span; segment times are in stream seconds.
     clips/blob_*.bin, clips/metadata.parquet          (only with --clips)
         one item per kept segment (final == ok on a kept stream), id = segment id
@@ -33,14 +33,16 @@ import json
 import subprocess
 from pathlib import Path
 
+from .common import wav16k
 from .report import iter_final_runs, row_stream, stream_scores
 
 CLIP_CHUNK_SAMPLES = 500_000_000      # ~8.7 h of 16 kHz audio per append (one or two bins)
 
 
-def _wav(run, r, stream):
-    legacy = "stream" not in r
-    return Path(run) / "audio16k" / (f"{r['conv']}_{r['spk']}.wav" if legacy else f"{stream}.wav")
+def _wav(run, r, stream, variant):
+    if "stream" not in r:       # standalone openyap-relabel run
+        return Path(run) / "audio16k" / f"{r['conv']}_{r['spk']}.wav"
+    return wav16k(run, stream, variant)
 
 
 def _existing(archive):
@@ -68,12 +70,16 @@ def write_omniio(source, cfg, clips=False, workers=32, final_dir="final", log=pr
     out = Path(cfg["omniio_dir"])
     out.mkdir(parents=True, exist_ok=True)
     min_ovr = float(cfg["min_ovr"])
-    try:
-        mos = stream_scores(source, cfg)
-    except FileNotFoundError:
-        mos = None
-        log(f"[omniio] no DNSMOS scores at {cfg['dnsmos_csv']}: stream keep is null", flush=True)
-    chans = {ch.file_id: ch for ch in source.channels(audio=cfg["audio"])}
+    variant = cfg["audio"]["export"]
+    mos = None
+    if not cfg["stages"]["dnsmos"]:
+        log("[omniio] relabel.stages.dnsmos is false: stream keep is null", flush=True)
+    else:
+        try:
+            mos = stream_scores(source, cfg)
+        except FileNotFoundError:
+            log(f"[omniio] no DNSMOS scores at {cfg['dnsmos_csv']}: stream keep is null", flush=True)
+    chans = {ch.file_id: ch for ch in source.channels(audio=variant)}
 
     segs, streams, wavs = [], {}, {}
     for run, r in iter_final_runs(cfg, final_dir):
@@ -92,7 +98,7 @@ def write_omniio(source, cfg, clips=False, workers=32, final_dir="final", log=pr
                 "speaker": ch.speaker if ch else None, "recording_id": rid, "channel": chan,
                 "duration": None, "dnsmos_sig": m.get("sig"), "dnsmos_bak": m.get("bak"),
                 "dnsmos_ovr": m.get("ovr"), "keep": keep, "segment_hours": 0.0, "ok_hours": 0.0}
-            wavs[stream] = _wav(run, r, stream)
+            wavs[stream] = _wav(run, r, stream, variant)
         dur = r["end"] - r["start"]
         st["segment_hours"] += dur / 3600
         if r["final"] == "ok":
@@ -149,7 +155,8 @@ def write_omniio(source, cfg, clips=False, workers=32, final_dir="final", log=pr
     readme = {
         "corpus": source.name, "created": datetime.date.today().isoformat(),
         "config": source.config.get("_config_path"), "relabel_out": str(cfg["out"]),
-        "audio_variant": cfg["audio"], "sample_rate": 16000, "format": "flac, 16 bit, mono",
+        "audio_variant": variant, "audio_by_stage": cfg["audio"], "stages": cfg["stages"],
+        "sample_rate": 16000, "format": "flac, 16 bit, mono",
         "min_ovr": min_ovr, "max_drift_ms": cfg["finalize"]["max_drift_ms"],
         "filter_thr": cfg["filter"]["thr"], "duplexdataprep_commit": _commit(),
         "streams": len(streams), "streams_kept": len(kept),

@@ -10,7 +10,7 @@ For each non-empty segment in filtered.jsonl:
 Splitting took drifting segments from 4.8 % to 2.1 % of audio on the pilot.
 
 Writes mfa/corpus_stream/<stream>.{wav,TextGrid} (the wav hard-linked from
-audio16k/, pieces as TextGrid intervals on a tier named after the stream, so
+the 16 kHz copy of the `mfa` audio variant, pieces as TextGrid intervals on a tier named after the stream, so
 MFA adapts per stream) and mfa/split_map_stream.jsonl. One file pair per
 stream keeps the file count low (group quota). Needs praatio + soundfile (mfa env).
 """
@@ -28,14 +28,14 @@ from .common import load_streams, read_jsonl, wav16k
 norm = lambda w: re.sub(r"[^a-z']", "", w.lower())  # noqa: E731
 
 
-def write_stream_corpus(run, corpus, pieces):
+def write_stream_corpus(run, corpus, pieces, variant):
     import soundfile as sf
     from praatio import textgrid
     by = {}
     for p in pieces:
         by.setdefault(p["stream"], []).append(p)
     for stream, ps in by.items():
-        src = wav16k(run, stream)
+        src = wav16k(run, stream, variant)
         dst = corpus / f"{stream}.wav"
         if not dst.exists():
             os.link(src, dst)
@@ -52,7 +52,7 @@ def write_stream_corpus(run, corpus, pieces):
         tg.save(str(corpus / f"{stream}.TextGrid"), format="long_textgrid", includeBlankSpaces=True)
 
 
-def split_shard(run, cfg, log=print) -> dict:
+def split_shard(run, cfg, variant="raw", log=print) -> dict:
     min_pause = float(cfg["min_pause"])
     rows = [r for r in read_jsonl(run / "filtered.jsonl") if r["text"].split()]
     streams = load_streams(run)
@@ -87,7 +87,7 @@ def split_shard(run, cfg, log=print) -> dict:
             if text:
                 pieces.append({"piece": f"{r['id']}_p{k:02d}", "seg": r["id"], "stream": r["stream"],
                                "start": bounds[k], "end": bounds[k + 1], "text": text})
-    write_stream_corpus(run, corpus, pieces)
+    write_stream_corpus(run, corpus, pieces, variant)
     with open(run / "mfa" / "split_map_stream.jsonl", "w") as f:
         for p in pieces:
             f.write(json.dumps(p) + "\n")
@@ -95,5 +95,5 @@ def split_shard(run, cfg, log=print) -> dict:
     log(f"{len(rows)} segments -> {len(pieces)} pieces; cuts made {n_cut}, pauses not cut "
         f"(ambiguous text) {n_skipped}; piece duration median {durs[len(durs) // 2]:.1f} s, "
         f"p90 {durs[9 * len(durs) // 10]:.1f} s, max {durs[-1]:.1f} s", flush=True)
-    return {"run": str(run), "segments": len(rows), "pieces": len(pieces), "cuts": n_cut,
+    return {"run": str(run), "audio": variant, "segments": len(rows), "pieces": len(pieces), "cuts": n_cut,
             "pauses_not_cut": n_skipped}

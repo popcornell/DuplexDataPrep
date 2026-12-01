@@ -16,13 +16,17 @@ from .corpora import available, get_source
 
 
 RELABEL_STEPS = ["streams", "segment", "nemotron", "granite", "filter", "split", "mfa-prep",
-                 "mfa-dict", "finalize", "summary", "dnsmos-filter", "export", "omniio", "paths"]
+                 "mfa-dict", "finalize", "summary", "dnsmos-filter", "export", "omniio", "paths", "plan"]
 
 
 def run_relabel(source, a):
     """One relabel step; per-shard steps loop over `--shards`."""
     from .relabel.config import relabel_config, shard_dirs
     cfg = relabel_config(source)
+    if a.step == "plan":        # what the jobs read: audio per stage, enabled stages
+        from .relabel.config import copy_variants
+        return {"audio": cfg["audio"], "stages": cfg["stages"], "copies_16k": copy_variants(cfg),
+                "out": str(cfg["out"]), "dnsmos_csv": str(cfg["dnsmos_csv"])}
     if a.step == "streams":
         from .relabel.streams import write_streams
         return write_streams(source, cfg, limit=a.limit, overwrite=a.overwrite)
@@ -30,6 +34,8 @@ def run_relabel(source, a):
         from .relabel.report import summary
         return summary(source, cfg, final_dir=a.final_dir)
     if a.step == "dnsmos-filter":
+        if not cfg["stages"]["dnsmos"]:
+            raise SystemExit("relabel dnsmos-filter: relabel.stages.dnsmos is false")
         from .relabel.report import dnsmos_filter
         return dnsmos_filter(source, cfg, final_dir=a.final_dir)
     if a.step == "export":
@@ -47,6 +53,13 @@ def run_relabel(source, a):
         return [str(r) for r in runs]
     if a.step in ("mfa-prep", "mfa-dict") and not a.base_dict:
         raise SystemExit(f"relabel {a.step} needs --base-dict")
+    if a.step in ("segment", "nemotron", "granite", "split", "finalize"):
+        from .relabel.common import check_variants
+        for run in runs:
+            check_variants(run, cfg)
+    if a.step in ("split", "mfa-prep", "mfa-dict") and not cfg["stages"]["mfa"]:
+        raise SystemExit(f"relabel {a.step}: relabel.stages.mfa is false")
+    aud, stages = cfg["audio"], cfg["stages"]
     out = []
     for run in runs:
         if a.step == "segment":
@@ -54,19 +67,22 @@ def run_relabel(source, a):
             if (run / "segments.jsonl").exists() and not a.overwrite:
                 out.append({"run": str(run), "skipped": "segments.jsonl exists"})
                 continue
-            out.append(segment_shard(run, cfg["segment"], workers=a.workers))
+            from .relabel.config import copy_variants
+            out.append(segment_shard(run, cfg["segment"], variants=copy_variants(cfg),
+                                     vad_variant=aud["segment"], workers=a.workers))
         elif a.step == "nemotron":
             from .relabel.asr import run_nemotron
-            out.append(run_nemotron(run, cfg["nemotron"]))
+            out.append(run_nemotron(run, cfg["nemotron"], variant=aud["asr"]))
         elif a.step == "granite":
             from .relabel.asr import run_granite
-            out.append(run_granite(run, cfg["granite"]))
+            out.append(run_granite(run, cfg["granite"], variant=aud["asr"]))
         elif a.step == "filter":
             from .relabel.filter import filter_shard
-            out.append(filter_shard(run, cfg["filter"], cfg["nemotron"].get("prompt", "verbatim")))
+            out.append(filter_shard(run, cfg["filter"], cfg["nemotron"].get("prompt", "verbatim"),
+                                    use_granite=stages["granite"]))
         elif a.step == "split":
             from .relabel.split import split_shard
-            out.append(split_shard(run, cfg["split"]))
+            out.append(split_shard(run, cfg["split"], variant=aud["mfa"]))
         elif a.step == "mfa-prep":
             from .relabel.mfa import prep_oov
             out.append(prep_oov(run, a.base_dict))
@@ -75,7 +91,8 @@ def run_relabel(source, a):
             out.append(build_dict(run, a.base_dict))
         elif a.step == "finalize":
             from .relabel.finalize import finalize_shard
-            out.append(finalize_shard(run, cfg["finalize"], final_dir=a.final_dir))
+            out.append(finalize_shard(run, cfg["finalize"], final_dir=a.final_dir,
+                                      variant=aud["segment"], use_mfa=stages["mfa"]))
     return out
 
 
@@ -143,7 +160,7 @@ def main(argv=None) -> int:
     d.add_argument("--n-shards", type=int, default=1)
     d.add_argument("--limit", type=int, default=0, help="only the first N recordings")
     d.add_argument("--audio", default=None, choices=["raw", "restored"],
-                   help="default: audio.use from the config")
+                   help="default: relabel.audio.dnsmos, else audio.use")
     d.add_argument("--workers", type=int, default=32)
     d.add_argument("--no-resume", action="store_true")
 
@@ -225,12 +242,18 @@ def main(argv=None) -> int:
             return 1
     elif a.stage == "dnsmos":
         from .core.dnsmos import score
-        out = a.out
-        if out is None:
-            from .relabel.config import relabel_config
-            out = relabel_config(source)["dnsmos_csv"]
+        from .relabel.config import relabel_config
+        rcfg = None
+        if a.out is None or a.audio is None:
+            try:
+                rcfg = relabel_config(source)
+            except ValueError:          # no relabel.out: only fatal without --out
+                if a.out is None:
+                    raise
+        out = a.out or rcfg["dnsmos_csv"]
+        audio = a.audio or (rcfg["audio"]["dnsmos"] if rcfg else None)
         stats = score(source, out, shard=a.shard, n_shards=a.n_shards, limit=a.limit,
-                      audio=a.audio, workers=a.workers, resume=not a.no_resume)
+                      audio=audio, workers=a.workers, resume=not a.no_resume)
     elif a.stage == "cuts":
         from .core.cuts import build_cuts
         blocked = set()

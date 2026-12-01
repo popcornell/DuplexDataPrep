@@ -2,7 +2,7 @@
 
 Text for MFA = cleaned Nemotron verbatim (`text.clean_nemo`). Votes, each a
 loose WER against Nemotron:
-  - Granite
+  - Granite (unless relabel.stages.granite is false)
   - the reference labels, unless this stream's reference words also occur in
     a partner stream of the same session (share > dup_thr): those labels
     picked up the partner and get no vote
@@ -37,7 +37,7 @@ def provided_dup(stream, partners):
     return hit / max(len(cand), 1)
 
 
-def filter_shard(run, cfg, nemotron_prompt="verbatim", log=print) -> dict:
+def filter_shard(run, cfg, nemotron_prompt="verbatim", use_granite=True, log=print) -> dict:
     thr, dup_thr = float(cfg["thr"]), float(cfg["dup_thr"])
     segs = load_segments(run)
     streams = load_streams(run)
@@ -48,15 +48,15 @@ def filter_shard(run, cfg, nemotron_prompt="verbatim", log=print) -> dict:
                if st["timed"] else 0.0)
            for k, st in streams.items()}
     hyp = {name: {r["id"]: r.get("text") or "" for r in read_jsonl(run / f"hyp_{name}.jsonl")}
-           for name in (f"nemotron_{nemotron_prompt}", "granite")}
+           for name in [f"nemotron_{nemotron_prompt}"] + (["granite"] if use_granite else [])}
 
     rows = []
     for s in segs:
         nemo_raw = hyp[f"nemotron_{nemotron_prompt}"].get(s["id"], "")
         text, multi = clean_nemo(nemo_raw)
-        gr, pv = hyp["granite"].get(s["id"], ""), s.get("provided_text") or ""
+        gr, pv = hyp.get("granite", {}).get(s["id"], ""), s.get("provided_text") or ""
         prov_ok = dup[s["stream"]] <= dup_thr
-        w_g = lwer(nemo_raw, gr)
+        w_g = lwer(nemo_raw, gr) if use_granite else None
         w_p = lwer(nemo_raw, pv) if prov_ok else None
         votes = [w for w in (w_g, w_p) if w is not None]
         n_other = max(len(loose(gr).split()), len(loose(pv).split()))
@@ -80,7 +80,7 @@ def filter_shard(run, cfg, nemotron_prompt="verbatim", log=print) -> dict:
     dur = lambda r: r["end"] - r["start"]  # noqa: E731
     T = sum(map(dur, rows)) or 1.0
     L = [f"# Agreement filter ({run.name})", "",
-         f"threshold: loose WER <= {thr} vs Granite or reference labels "
+         f"threshold: loose WER <= {thr} vs {'Granite or ' if use_granite else ''}reference labels "
          f"(reference skipped where dup > {dup_thr})", "",
          "| status | segments | % audio |", "|---|---|---|"]
     for st, n in collections.Counter(r["status"] for r in rows).most_common():

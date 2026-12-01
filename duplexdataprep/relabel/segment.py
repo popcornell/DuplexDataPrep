@@ -7,7 +7,9 @@ would exceed `max_seg`. Islands longer than `max_seg` are split at reference
 word boundaries (hard split as a last resort).
 
 Writes, per shard:
-  audio16k/<stream>.wav   16 kHz mono copy of each stream
+  audio16k_<variant>/<stream>.wav   16 kHz mono copy of each stream, one per
+                          audio variant a stage uses (`relabel.audio`); VAD
+                          runs on the `segment` variant
   segments.jsonl          {id, stream, session, start, end, provided_text, has_pii_tag}
 
 Needs torch, torchaudio, silero_vad, soundfile (the `granite` env on ABCI).
@@ -18,7 +20,7 @@ from __future__ import annotations
 import os
 import re
 
-from .common import SR, load_streams, wav16k, write_jsonl
+from .common import SR, audio16k_dir, load_streams, source_audio, wav16k, write_jsonl
 
 PII_RE = re.compile(r"\[[A-Z_]+_\d+\]")
 P = {}          # segmentation parameters, set per process
@@ -95,16 +97,18 @@ def process_stream(job):
     import torch
     from silero_vad import get_speech_timestamps
 
-    run, st = job
+    run, st, variants, vad_variant = job
     stream = st["stream"]
-    out = wav16k(run, stream)
-    if not out.exists():
-        a, sr = sf.read(st["audio"], dtype="float32", always_2d=True)
+    for v in variants:
+        out = wav16k(run, stream, v)
+        if out.exists():
+            continue
+        a, sr = sf.read(source_audio(st, v), dtype="float32", always_2d=True)
         a16 = resample_chunked(a.mean(1) if a.shape[1] > 1 else a[:, 0], sr, SR)
         tmp = str(out) + ".tmp.wav"
         sf.write(tmp, a16, SR, subtype="PCM_16")
         os.replace(tmp, out)
-    a16, _ = sf.read(str(out), dtype="float32")
+    a16, _ = sf.read(str(wav16k(run, stream, vad_variant)), dtype="float32")
     dur = len(a16) / SR
     ts = get_speech_timestamps(torch.from_numpy(a16), _VAD, sampling_rate=SR, return_seconds=True)
     vad = [(t["start"], t["end"]) for t in ts]
@@ -123,15 +127,19 @@ def process_stream(job):
     return rows, msg
 
 
-def segment_shard(run, params, workers=1, log=print) -> dict:
+def segment_shard(run, params, variants=("raw",), vad_variant="raw", workers=1, log=print) -> dict:
+    """`variants`: the audio variants to copy at 16 kHz; `vad_variant` (one of
+    them) is the one VAD runs on."""
     streams = list(load_streams(run).values())
-    (run / "audio16k").mkdir(parents=True, exist_ok=True)
-    jobs = [(run, st) for st in streams]
+    variants = sorted(set(variants) | {vad_variant})
+    for v in variants:
+        audio16k_dir(run, v).mkdir(parents=True, exist_ok=True)
+    jobs = [(run, st, variants, vad_variant) for st in streams]
     results = {}
     if workers > 1:
         from multiprocessing import Pool
         with Pool(workers, initializer=_init_worker, initargs=(params,)) as pool:
-            for (_, st), (rows, msg) in zip(jobs, pool.imap(process_stream, jobs)):
+            for (_, st, _, _), (rows, msg) in zip(jobs, pool.imap(process_stream, jobs)):
                 results[st["stream"]] = rows
                 log(msg, flush=True)
     else:
@@ -142,4 +150,5 @@ def segment_shard(run, params, workers=1, log=print) -> dict:
             log(msg, flush=True)
     n = write_jsonl(run / "segments.jsonl", [r for st in streams for r in results[st["stream"]]])
     log(f"wrote {n} segments", flush=True)
-    return {"run": str(run), "streams": len(streams), "segments": n}
+    return {"run": str(run), "streams": len(streams), "segments": n, "variants": variants,
+            "vad_variant": vad_variant}

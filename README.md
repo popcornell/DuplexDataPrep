@@ -177,11 +177,11 @@ reference words). Every later stage reads that table.
 | step | what it does | env on ABCI | resource |
 |---|---|---|---|
 | `streams` | channels → stream tables; shards keep whole sessions together | data | login or CPU |
-| `segment` | 16 kHz copy, Silero VAD ∪ reference word spans, segments ≤ 30 s | granite | 1 rt_HC |
+| `segment` | 16 kHz copies, Silero VAD ∪ reference word spans, segments ≤ 30 s | granite | 1 rt_HC |
 | `nemotron` | Nemotron 3.5 Transcribe, verbatim prompt, local vLLM server | nemo-speech | 1 GPU |
-| `granite` | Granite Speech 5.0 2B, the cross check | granite | 1 GPU |
+| `granite` | Granite Speech 5.0 2B, the cross check (optional) | granite | 1 GPU |
 | `filter` | cleaned Nemotron text; trusted if loose WER ≤ 10 % vs Granite or vs the reference | granite | CPU |
-| `split` | cut at reference pauses ≥ 0.5 s; one wav + one TextGrid per stream | mfa | CPU |
+| `split` | cut at reference pauses ≥ 0.5 s; one wav + one TextGrid per stream (optional, with MFA) | mfa | CPU |
 | `mfa-prep`, `mfa-dict` | OOVs → `mfa g2p` → dictionary (the job runs `mfa`) | mfa | CPU |
 | `finalize` | MFA words/phones, timing flag (median drift > 200 ms) | mfa | CPU |
 | `summary`, `dnsmos-filter`, `export` | run summary, stream filter (OVRL ≥ 2.75), Lhotse manifests | data | CPU |
@@ -206,6 +206,45 @@ Decisions from the pilot (5 conversations, 1,492 segments, 3.4 h), kept as defau
   gaps < 0.5 s, regions ≥ 2 s, median over 9.01 s windows. Whole streams with
   OVRL < 2.75 are dropped. This protocol replaced the 12 × 10 s window protocol
   in `core.dnsmos`.
+
+### Choosing audio and stages per run
+
+Every input is assumed to be one speaker per channel already (duplex,
+telephone, close talk), so there is no separation stage. Two `relabel:` keys
+make the rest modular:
+
+```yaml
+relabel:
+  audio: raw                  # one variant for every stage, or per role:
+  # audio: {segment: raw, asr: raw, mfa: restored, dnsmos: raw, export: restored}
+  stages: {granite: true, mfa: true, dnsmos: true}
+```
+
+| role | what reads it |
+|---|---|
+| `segment` | Silero VAD |
+| `asr` | Nemotron and Granite |
+| `mfa` | `split` and MFA |
+| `dnsmos` | `duplexdataprep dnsmos` (original rate) |
+| `export` | Lhotse recordings (original rate) and the OMNIIO streams/clips |
+
+Roles left out take `audio.use`. Sidon output is sample exact against the raw
+file, so segment and word times are shared by all variants. `segment` writes
+one 16 kHz copy per variant in use (`shard_XX/audio16k_<variant>/`), so a
+mixed run doubles that storage. `streams` refuses to start if a restored file
+is missing (run `restore` first). Transcripts record their variant, and
+resuming them with another `asr` variant is refused.
+
+| stage off | effect |
+|---|---|
+| `granite: false` | no Granite job; the filter votes with the reference labels only (with no timed reference, segments over 2 words become `flag_no_vote`) |
+| `mfa: false` | no split, G2P or MFA; `final` is `ok` for trusted text, `words` empty, `drift_ms` null |
+| `dnsmos: false` | no DNSMOS job and no `dnsmos-filter`; `export` keeps every stream, OMNIIO `keep` is null |
+
+`relabel plan <corpus>` prints the resolved choice, and `submit_relabel.sh`
+and `relabel_post.sh` follow it. Runs made before this change (one variant,
+`shard_XX/audio16k/`) are still read as they are; per-stage audio on them
+needs `relabel streams --overwrite` and a new `segment`.
 
 A corpus without word times still works. Each token of a turn then spans the
 whole turn, which places segments and pauses between turns, and `drift_ms` is
@@ -289,7 +328,9 @@ the corpus manifests (`duplexdataprep manifest <corpus>`).
 `audio.restored_dir`. The output is `<restored_dir>/<file_id>.flac`, sample
 exact against the input. With `audio.use: restored` (or `configs/abci/sidon`)
 every later stage reads the restored files: `relabel`, `prep`, `dnsmos` and the
-export's recordings. On ABCI:
+export's recordings. To restore only some relabel stages, set `relabel.audio`
+per role instead (see [Choosing audio and stages per run](#choosing-audio-and-stages-per-run)).
+On ABCI:
 
 ```bash
 qsub -v RTYPE=rt_HG,CORPUS=sssd,SHARD=0,N_SHARDS=2 -o <log> jobs/abci/restore.sh   # one GPU per shard

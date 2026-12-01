@@ -52,6 +52,8 @@ dnsmos:
 
 relabel:
   out: /groups/gai51740/aci19134xt/relabel/openyap/raw    # restored run: .../openyap/sidon with audio.use: restored
+  # audio: {segment: raw, asr: raw, mfa: restored, dnsmos: raw, export: restored}   # per stage (default audio.use)
+  # stages: {granite: true, mfa: true, dnsmos: true}                                  # README "Choosing audio and stages"
   n_shards: 16
   shard_lists: $DDP_ROOT/configs/shards/openyap     # the shards of the finished run
   nemotron:
